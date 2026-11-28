@@ -29,6 +29,7 @@ import (
 	"github.com/sh0jitmy/aerovoice/internal/ed137"
 	"github.com/sh0jitmy/aerovoice/internal/media"
 	"github.com/sh0jitmy/aerovoice/internal/media/codec"
+	"github.com/sh0jitmy/aerovoice/internal/metrics"
 	"github.com/sh0jitmy/aerovoice/internal/sip"
 )
 
@@ -49,19 +50,24 @@ type Service struct {
 	rtpSession *media.RTPSession
 	toneGen    *media.ToneGenerator
 
-	// Real-time state
+	// Real-time state & PTT Priority Arbitration
 	isSessionConnected bool
 	clientSIPAddr      string
 	rxPTTActive        bool
 	rxPTTType          ed137.PTTType
 	rxPTTID            uint8
+	rxPTTStartTime     time.Time
+	rxLastPTTPacket    time.Time
+	pttBlockedCount    uint64
+	pttOverrideCount   uint64
 	rxSQUActive        bool
 	rxAudioLevel       float64
 	rxAudioLevelDB     float64
 
 	// Downlink Tx state
 	txSQUActive       bool
-	audioSource       string // "pilot_voice", "pilot_voice_ja", "tone_1khz", "beep_400hz", "loopback", "simulated_voice", "telephony_voice", "telephony_voice_ja"
+	txSQI             uint8
+	audioSource       string
 	voicePlayer       *media.VoicePromptPlayer
 	voicePlayerJa     *media.VoicePromptPlayer
 	telephonyPlayer   *media.VoicePromptPlayer
@@ -82,6 +88,7 @@ type Service struct {
 	logMu     sync.RWMutex
 	ctx       context.Context
 	cancel    context.CancelFunc
+	wg        sync.WaitGroup
 }
 
 // NewService creates a GRS emulator service.
@@ -96,6 +103,10 @@ func NewService(cfg *config.GRSConfig) (*Service, error) {
 	if src == "" {
 		src = "pilot_voice"
 	}
+	sqi := cfg.GRS.SQI
+	if sqi == 0 {
+		sqi = 100
+	}
 
 	svc := &Service{
 		cfg:               cfg,
@@ -105,6 +116,7 @@ func NewService(cfg *config.GRSConfig) (*Service, error) {
 		telephonyPlayer:   telephonyPlayer,
 		telephonyPlayerJa: telephonyPlayerJa,
 		audioSource:       src,
+		txSQI:             sqi,
 		ptime:             cfg.GRS.DefaultPtime,
 		injJitterMs:       cfg.GRS.Impairment.JitterMs,
 		injLossPct:        cfg.GRS.Impairment.LossPercent,
@@ -118,7 +130,11 @@ func NewService(cfg *config.GRSConfig) (*Service, error) {
 	sipCfg := sip.SIPNodeConfig{
 		Host:          cfg.GRS.SIPHost,
 		Port:          cfg.GRS.SIPPort,
+		Transport:     cfg.GRS.SIPTransport,
+		TLSCertFile:   cfg.GRS.TLSCertFile,
+		TLSKeyFile:    cfg.GRS.TLSKeyFile,
 		UserAgentName: "GRS-Emulator/1.0",
+		WG67Version:   ed137.WG67VersionRadio,
 		OnInvite:      svc.handleSIPInvite,
 		OnBye:         svc.handleSIPBye,
 		OnOptions:     svc.handleSIPOptions,
@@ -149,9 +165,13 @@ func NewService(cfg *config.GRSConfig) (*Service, error) {
 	}
 	svc.rtpSession = rtpSess
 	rtpSess.SetImpairment(svc.injJitterMs, svc.injLossPct)
+	rtpSess.SetSQI(sqi)
 
-	svc.logEvent("SYS", "INT", "INFO", fmt.Sprintf("GRS Station %s started on SIP %s:%d, RTP port %d",
-		cfg.GRS.StationName, cfg.GRS.SIPHost, cfg.GRS.SIPPort, cfg.GRS.RTPPort))
+	svc.wg.Add(1)
+	go svc.pttWatchdogLoop()
+
+	svc.logEvent("SYS", "INT", "INFO", fmt.Sprintf("GRS Station %s started on SIP %s:%d/%s, RTP port %d (SQI=%d)",
+		cfg.GRS.StationName, cfg.GRS.SIPHost, cfg.GRS.SIPPort, sipNode.Transport(), cfg.GRS.RTPPort, sqi))
 
 	return svc, nil
 }
@@ -159,9 +179,99 @@ func NewService(cfg *config.GRSConfig) (*Service, error) {
 // Close cleans up GRS resources.
 func (s *Service) Close() error {
 	s.cancel()
+	s.wg.Wait()
 	_ = s.rtpSession.Close()
 	_ = s.sipNode.Close()
 	return nil
+}
+
+func (s *Service) pttWatchdogLoop() {
+	defer s.wg.Done()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			if s.rxPTTActive {
+				// Release PTT if idle > 300ms (sender stopped transmitting without PTTOff packet)
+				if !s.rxLastPTTPacket.IsZero() && time.Since(s.rxLastPTTPacket) > 300*time.Millisecond {
+					s.rxPTTActive = false
+					s.rxPTTType = ed137.PTTOff
+					s.rxPTTID = 0
+					s.rxPTTStartTime = time.Time{}
+				} else if s.cfg.GRS.TxTimeoutSeconds > 0 && !s.rxPTTStartTime.IsZero() &&
+					time.Since(s.rxPTTStartTime) > time.Duration(s.cfg.GRS.TxTimeoutSeconds)*time.Second {
+					// Stuck-Mic protection
+					s.rxPTTActive = false
+					s.rxPTTType = ed137.PTTOff
+					s.rxPTTID = 0
+					s.rxPTTStartTime = time.Time{}
+					s.logEvent("ED-137", "RX", "WARN", fmt.Sprintf("Stuck-Mic Tx timeout (%ds) -> forcibly released uplink PTT", s.cfg.GRS.TxTimeoutSeconds))
+				}
+			}
+			s.mu.Unlock()
+		}
+	}
+}
+
+// EvaluatePTT applies EUROCAE ED-137C PTT priority arbitration (Emergency > Priority > Normal > Test).
+// Returns (accepted bool, overridden bool).
+func (s *Service) EvaluatePTT(pttType ed137.PTTType, pttID uint8) (bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.evaluatePTTLocked(pttType, pttID)
+}
+
+func (s *Service) evaluatePTTLocked(pttType ed137.PTTType, pttID uint8) (bool, bool) {
+	if pttType == ed137.PTTOff {
+		if s.rxPTTActive && (pttID == 0 || pttID == s.rxPTTID) {
+			s.rxPTTActive = false
+			s.rxPTTType = ed137.PTTOff
+			s.rxPTTID = 0
+			s.rxPTTStartTime = time.Time{}
+			s.logEvent("ED-137", "RX", "INFO", "[ED-137] PTT OFF detected from VCS")
+		}
+		return true, false
+	}
+
+	s.rxLastPTTPacket = time.Now()
+
+	// No active transmitter -> grant PTT
+	if !s.rxPTTActive {
+		s.rxPTTActive = true
+		s.rxPTTType = pttType
+		s.rxPTTID = pttID
+		s.rxPTTStartTime = time.Now()
+		s.logEvent("ED-137", "RX", "INFO", fmt.Sprintf("[ED-137] PTT ON granted (Type: %s, ID: %d)", pttType.String(), pttID))
+		return true, false
+	}
+
+	// Same controller continuing or upgrading its own transmission
+	if s.rxPTTID == pttID {
+		s.rxPTTType = pttType
+		return true, false
+	}
+
+	// Competing controller: higher priority overrides lower priority
+	if pttType.PriorityRank() > s.rxPTTType.PriorityRank() {
+		oldType := s.rxPTTType
+		oldID := s.rxPTTID
+		s.rxPTTType = pttType
+		s.rxPTTID = pttID
+		s.rxPTTStartTime = time.Now()
+		s.pttOverrideCount++
+		s.logEvent("ED-137", "RX", "WARN", fmt.Sprintf("[ED-137] PTT OVERRIDE: %s(ID:%d) preempted %s(ID:%d)", pttType.String(), pttID, oldType.String(), oldID))
+		return true, true
+	}
+
+	// Lower or equal priority from another controller is blocked
+	s.pttBlockedCount++
+	s.logEvent("ED-137", "RX", "WARN", fmt.Sprintf("[ED-137] PTT BLOCKED: %s(ID:%d) rejected while %s(ID:%d) holds channel", pttType.String(), pttID, s.rxPTTType.String(), s.rxPTTID))
+	return false, false
 }
 
 // SetSquelch turns downlink Squelch ON or OFF.
@@ -171,12 +281,24 @@ func (s *Service) SetSquelch(on bool) {
 
 	s.txSQUActive = on
 	if on {
-		s.logEvent("ED-137", "TX", "INFO", fmt.Sprintf("Downlink SQUELCH turned ON (Source: %s, ptime: %dms)", s.audioSource, s.ptime))
-		s.rtpSession.StartTx(ed137.PTTOff, 0, true, s.generateAudioFrame)
+		s.logEvent("ED-137", "TX", "INFO", fmt.Sprintf("Downlink SQUELCH turned ON (Source: %s, ptime: %dms, SQI: %d)", s.audioSource, s.ptime, s.txSQI))
+		s.rtpSession.StartTx(ed137.PTTOff, s.rxPTTID, true, s.generateAudioFrame)
 	} else {
 		s.logEvent("ED-137", "TX", "INFO", "Downlink SQUELCH turned OFF")
 		s.rtpSession.StopTx()
 	}
+}
+
+// SetSQI sets the downlink Signal Quality Index (0..100) for BSS testing.
+func (s *Service) SetSQI(sqi uint8) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sqi > 100 {
+		sqi = 100
+	}
+	s.txSQI = sqi
+	s.rtpSession.SetSQI(sqi)
+	s.logEvent("ED-137", "INT", "INFO", fmt.Sprintf("Downlink SQI updated to %d", sqi))
 }
 
 // SetAudioSource changes the downlink audio test source.
@@ -220,34 +342,42 @@ func (s *Service) SetSilentDrop(drop bool) {
 
 // CallVCS initiates a telephone call from GRS to VCS (for testing incoming call UI).
 func (s *Service) CallVCS(targetURI string) error {
-	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(s.ctx, 20*time.Second)
 	defer cancel()
 
-	sdpOffer, err := sip.BuildRadioSDP(s.cfg.GRS.RTPHost, s.cfg.GRS.RTPPort, codec.PayloadTypePCMA, s.ptime)
+	sdpOffer, err := sip.BuildED137SDP(s.cfg.GRS.RTPHost, s.cfg.GRS.RTPPort, codec.PayloadTypePCMA, s.ptime, sip.RadioSDPOptions{
+		SessionType: "Phone",
+		TxRxMode:    "TxRx",
+		SRTP:        s.cfg.GRS.SRTPEnabled,
+	})
 	if err != nil {
 		return err
 	}
 
-	call, _, err := s.sipNode.Call(ctx, targetURI, sdpOffer)
+	call, sdpAnswer, err := s.sipNode.Call(ctx, targetURI, sdpOffer)
 	if err != nil {
 		return err
+	}
+
+	if answer, err := sip.ParseRadioSDP(sdpAnswer); err == nil && answer.Port > 0 {
+		_ = s.rtpSession.SetRemoteAddr(answer.IP, answer.Port)
 	}
 
 	s.mu.Lock()
 	s.activePhoneCall = call
 	s.isSessionConnected = true
-	s.logEvent("SIP", "TX", "INFO", fmt.Sprintf("Called VCS at %s", targetURI))
+	s.logEvent("SIP", "TX", "INFO", fmt.Sprintf("Called VCS at %s (answered)", targetURI))
+	s.rtpSession.StartTx(ed137.PTTOff, 0, false, s.generateAudioFrame)
 	s.mu.Unlock()
 
-	// Terminate call after 5 seconds
+	// Automatically terminate demo call after 5 seconds unless hung up earlier
 	go func() {
-		time.Sleep(5 * time.Second)
-		_ = call.Hangup(context.Background())
-		s.mu.Lock()
-		s.activePhoneCall = nil
-		s.isSessionConnected = false
-		s.logEvent("SIP", "TX", "INFO", "Phone call terminated")
-		s.mu.Unlock()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+			_ = s.EndPhoneCall()
+		}
 	}()
 
 	return nil
@@ -256,11 +386,16 @@ func (s *Service) CallVCS(targetURI string) error {
 // EndPhoneCall terminates the active telephone call.
 func (s *Service) EndPhoneCall() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	call := s.activePhoneCall
+	s.activePhoneCall = nil
+	s.isSessionConnected = false
+	s.rtpSession.StopTx()
+	s.mu.Unlock()
 
-	if s.activePhoneCall != nil {
-		err := s.activePhoneCall.Hangup(s.ctx)
-		s.activePhoneCall = nil
+	if call != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		err := call.Hangup(ctx)
 		s.logEvent("SIP", "TX", "INFO", "Phone call terminated")
 		return err
 	}
@@ -276,9 +411,12 @@ type StateSnapshot struct {
 	RxPTTActive      bool                      `json:"rx_ptt_active"`
 	RxPTTType        string                    `json:"rx_ptt_type"`
 	RxPTTID          uint8                     `json:"rx_ptt_id"`
+	PTTBlockedCount  uint64                    `json:"ptt_blocked_count"`
+	PTTOverrideCount uint64                    `json:"ptt_override_count"`
 	RxSQUActive      bool                      `json:"rx_squ_active"`
 	RxLevelDB        float64                   `json:"rx_level_db"`
 	TxSQUActive      bool                      `json:"tx_squ_active"`
+	TxSQI            uint8                     `json:"tx_sqi"`
 	AudioSource      string                    `json:"audio_source"`
 	VCSSIPURI        string                    `json:"vcs_sip_uri"`
 	Ptime            int                       `json:"ptime"`
@@ -312,9 +450,12 @@ func (s *Service) Snapshot() StateSnapshot {
 		RxPTTActive:      s.rxPTTActive,
 		RxPTTType:        pttTypeStr,
 		RxPTTID:          s.rxPTTID,
+		PTTBlockedCount:  s.pttBlockedCount,
+		PTTOverrideCount: s.pttOverrideCount,
 		RxSQUActive:      s.rxSQUActive,
 		RxLevelDB:        math.Round(s.rxAudioLevelDB*10) / 10,
 		TxSQUActive:      s.txSQUActive,
+		TxSQI:            s.txSQI,
 		AudioSource:      s.audioSource,
 		VCSSIPURI:        s.cfg.GRS.VCSSIPURI,
 		Ptime:            s.ptime,
@@ -323,6 +464,25 @@ func (s *Service) Snapshot() StateSnapshot {
 		SilentDrop:       s.silentDrop,
 		Stats:            s.rtpSession.Stats(),
 		RecentLogs:       logs,
+	}
+}
+
+// MetricsSnapshot collects current GRS telemetry for Prometheus exposition.
+func (s *Service) MetricsSnapshot() metrics.GRSSnapshot {
+	snap := s.Snapshot()
+	return metrics.GRSSnapshot{
+		StationName:       snap.StationName,
+		Frequency:         snap.Frequency,
+		SessionConnected:  snap.SessionConnected,
+		RxPTTActive:       snap.RxPTTActive,
+		TxSQUActive:       snap.TxSQUActive,
+		RxJitterMs:        snap.Stats.RxJitterMs,
+		LossRatePct:       snap.Stats.LossRate,
+		PacketsReceived:   snap.Stats.PacketsReceived,
+		PacketsSent:       snap.Stats.PacketsSent,
+		JitterDroppedLate: snap.Stats.JitterDroppedLate,
+		PTTBlockedCount:   snap.PTTBlockedCount,
+		PTTOverrideCount:  snap.PTTOverrideCount,
 	}
 }
 
@@ -336,17 +496,15 @@ func (s *Service) handleRTPPacket(ext *ed137.RadioHeaderExtension, pcmSamples []
 	defer s.mu.Unlock()
 
 	if ext != nil {
-		oldPTT := s.rxPTTActive
-		s.rxPTTActive = ext.PTTType != ed137.PTTOff
-		s.rxPTTType = ext.PTTType
-		s.rxPTTID = ext.PTTID
+		accepted, _ := s.evaluatePTTLocked(ext.PTTType, ext.PTTID)
 		s.rxSQUActive = ext.Squelch
-
-		if !oldPTT && s.rxPTTActive {
-			s.logEvent("ED-137", "RX", "INFO", fmt.Sprintf("[ED-137] PTT ON detected from VCS (Type: %s, ID: %d)", ext.PTTType.String(), ext.PTTID))
-		} else if oldPTT && !s.rxPTTActive {
-			s.logEvent("ED-137", "RX", "INFO", "[ED-137] PTT OFF detected from VCS")
+		if !accepted {
+			return // Drop audio from blocked competing PTT sender
 		}
+	}
+
+	if len(pcmSamples) == 0 {
+		return
 	}
 
 	// Calculate audio level (RMS & dBFS)
@@ -384,20 +542,26 @@ func (s *Service) handleSIPInvite(caller, recipient, callID string, sdpOffer []b
 	s.clientSIPAddr = caller
 	s.logEvent("SIP", "RX", "INFO", fmt.Sprintf("Received SIP INVITE to %s from %s (CallID: %s)", recipient, caller, callID))
 
-	// Parse client SDP to set remote RTP address
+	// Parse client SDP to set remote RTP address and ED-137C parameters
 	mediaInfo, err := sip.ParseRadioSDP(sdpOffer)
 	if err == nil && mediaInfo.Port > 0 {
 		_ = s.rtpSession.SetRemoteAddr(mediaInfo.IP, mediaInfo.Port)
-		s.logEvent("ED-137", "INT", "INFO", fmt.Sprintf("Set RTP remote destination to %s:%d (ptime=%dms)",
-			mediaInfo.IP, mediaInfo.Port, mediaInfo.Ptime))
+		s.logEvent("ED-137", "INT", "INFO", fmt.Sprintf("Set RTP remote destination to %s:%d (ptime=%dms, type=%s)",
+			mediaInfo.IP, mediaInfo.Port, mediaInfo.Ptime, mediaInfo.SessionType))
 		if mediaInfo.Ptime > 0 {
 			s.ptime = mediaInfo.Ptime
 			s.rtpSession.SetPtime(mediaInfo.Ptime)
 		}
 	}
 
-	// Build 200 OK SDP Answer
-	answerSDP, err := sip.BuildRadioSDP(s.cfg.GRS.RTPHost, s.cfg.GRS.RTPPort, codec.PayloadTypePCMA, s.ptime)
+	// Build ED-137C 200 OK SDP Answer
+	answerSDP, err := sip.BuildED137SDP(s.cfg.GRS.RTPHost, s.cfg.GRS.RTPPort, codec.PayloadTypePCMA, s.ptime, sip.RadioSDPOptions{
+		SessionType: "Radio",
+		TxRxMode:    "TxRx",
+		BSSMethod:   "RSSI",
+		FrequencyID: strings.TrimSpace(strings.TrimSuffix(s.cfg.GRS.Frequency, "MHz")),
+		SRTP:        s.cfg.GRS.SRTPEnabled,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -406,7 +570,11 @@ func (s *Service) handleSIPInvite(caller, recipient, callID string, sdpOffer []b
 	isRadioEndpoint := strings.Contains(strings.ToLower(recipient), "radio")
 	if !isRadioEndpoint && s.cfg.GRS.Telephone.AutoAnswer {
 		go func() {
-			time.Sleep(100 * time.Millisecond)
+			select {
+			case <-s.ctx.Done():
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			s.logEvent("SIP", "TX", "INFO", "Telephone Auto-Answer triggered tone transmission")
@@ -423,6 +591,8 @@ func (s *Service) handleSIPBye(callID string) {
 
 	s.isSessionConnected = false
 	s.rxPTTActive = false
+	s.rxPTTType = ed137.PTTOff
+	s.rxPTTID = 0
 	s.rxSQUActive = false
 	s.rtpSession.StopTx()
 	s.logEvent("SIP", "RX", "INFO", fmt.Sprintf("Session terminated via BYE (CallID: %s)", callID))
@@ -459,14 +629,12 @@ func (s *Service) generateAudioFrame(nSamples int) []int16 {
 	case "simulated_voice":
 		return s.toneGen.GenerateSimulatedVoice(nSamples)
 	case "loopback":
-		// FIFO playout of received VCS audio
 		if len(s.loopbackQueue) >= nSamples {
 			out := make([]int16, nSamples)
 			copy(out, s.loopbackQueue[:nSamples])
 			s.loopbackQueue = s.loopbackQueue[nSamples:]
 			return out
 		}
-		// When buffer has drained or not yet filled, transmit clean silence
 		return make([]int16, nSamples)
 	default:
 		return s.voicePlayer.NextFrame(nSamples)

@@ -29,26 +29,24 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/sh0jitmy/aerovoice/internal/ed137"
 	"github.com/sh0jitmy/aerovoice/internal/media"
+	"github.com/sh0jitmy/aerovoice/internal/metrics"
 	"github.com/sh0jitmy/aerovoice/internal/pcap"
+	"github.com/sh0jitmy/aerovoice/internal/security"
 )
-
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true // Allow local origins for test & simulation
-	},
-}
 
 // WebServer manages the VCS Web Dashboard and WebSocket connections.
 type WebServer struct {
 	svc         *VCSService
 	recorder    *media.Recorder
 	server      *http.Server
+	upgrader    websocket.Upgrader
 	wsClients   map[*websocket.Conn]bool
 	wsMu        sync.Mutex
 	lastPCAPWAV []byte
@@ -58,9 +56,13 @@ type WebServer struct {
 
 // NewWebServer initializes and launches the VCS web console server on specified host/port.
 func NewWebServer(svc *VCSService, recorder *media.Recorder, host string, port int) (*WebServer, error) {
+	secCfg := svc.Config().SecuritySettings()
 	ws := &WebServer{
-		svc:       svc,
-		recorder:  recorder,
+		svc:      svc,
+		recorder: recorder,
+		upgrader: websocket.Upgrader{
+			CheckOrigin: security.NewOriginChecker(secCfg.AllowedOrigins),
+		},
 		wsClients: make(map[*websocket.Conn]bool),
 	}
 
@@ -72,6 +74,11 @@ func NewWebServer(svc *VCSService, recorder *media.Recorder, host string, port i
 	mux.HandleFunc("/static/app.js", ws.handleAppJS)
 	mux.HandleFunc("/static/htmx.min.js", ws.handleHTMX)
 	mux.HandleFunc("/ws", ws.handleWebSocket)
+	mux.HandleFunc("/metrics", ws.handleMetrics)
+
+	if secCfg.EnablePprof {
+		security.RegisterLoopbackPprof(mux)
+	}
 
 	// HTMX Partial Components
 	mux.HandleFunc("/ui/components/radio-channels", ws.handleUIRadioChannels)
@@ -80,21 +87,34 @@ func NewWebServer(svc *VCSService, recorder *media.Recorder, host string, port i
 	mux.HandleFunc("/ui/components/supervision-panel", ws.handleUISupervision)
 	mux.HandleFunc("/ui/components/logs-terminal", ws.handleUILogsTerminal)
 
-	// API Endpoints
+	// Radio API Endpoints
 	mux.HandleFunc("/api/radio/connect", ws.handleRadioConnect)
 	mux.HandleFunc("/api/radio/disconnect", ws.handleRadioDisconnect)
 	mux.HandleFunc("/api/radio/ptt", ws.handleRadioPTT)
 	mux.HandleFunc("/api/radio/send-voice", ws.handleRadioSendVoice)
 	mux.HandleFunc("/api/radio/jitter-buffer", ws.handleRadioJitterBuffer)
 	mux.HandleFunc("/api/radio/volume", ws.handleRadioVolume)
+	mux.HandleFunc("/api/radio/failover", ws.handleRadioFailover)
+	mux.HandleFunc("/api/radio/couple", ws.handleRadioCouple)
+	mux.HandleFunc("/api/radio/uncouple", ws.handleRadioUncouple)
 
+	// Telephony API Endpoints
 	mux.HandleFunc("/api/telephony/dial", ws.handleTelephonyDial)
 	mux.HandleFunc("/api/telephony/dial-uri", ws.handleTelephonyDialURI)
 	mux.HandleFunc("/api/telephony/hangup", ws.handleTelephonyHangup)
+	mux.HandleFunc("/api/telephony/answer", ws.handleTelephonyAnswer)
+	mux.HandleFunc("/api/telephony/reject", ws.handleTelephonyReject)
 
+	// Recording & PCAP API Endpoints
 	mux.HandleFunc("/api/recordings/audio", ws.handleRecordingAudio)
 	mux.HandleFunc("/api/pcap/upload", ws.handlePCAPUpload)
 	mux.HandleFunc("/api/pcap/wav", ws.handlePCAPWAV)
+	mux.HandleFunc("/api/pcap/capture/start", ws.handlePCAPCaptureStart)
+	mux.HandleFunc("/api/pcap/capture/stop", ws.handlePCAPCaptureStop)
+	mux.HandleFunc("/api/pcap/capture/status", ws.handlePCAPCaptureStatus)
+	mux.HandleFunc("/api/pcap/capture/download", ws.handlePCAPCaptureDownload)
+	mux.HandleFunc("/api/pcap/capture/analyze", ws.handlePCAPCaptureAnalyze)
+
 	mux.HandleFunc("/api/logs", ws.handleAPILogs)
 	mux.HandleFunc("/api/logs/clear", ws.handleAPILogsClear)
 	mux.HandleFunc("/docs/manual", ws.handleManual)
@@ -117,7 +137,7 @@ func NewWebServer(svc *VCSService, recorder *media.Recorder, host string, port i
 	actualAddr := ln.Addr().String()
 	ws.server = &http.Server{
 		Addr:              actualAddr,
-		Handler:           mux,
+		Handler:           security.Middleware(secCfg, mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -212,25 +232,17 @@ func (w *WebServer) handleAppJS(rw http.ResponseWriter, r *http.Request) {
 
 func (w *WebServer) handleHTMX(rw http.ResponseWriter, r *http.Request) {
 	rw.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-	// Look up htmx.min.js in repository
-	paths := []string{
-		"internal/web/static/js/htmx.min.js",
-		"../internal/web/static/js/htmx.min.js",
-		"../../internal/web/static/js/htmx.min.js",
-	}
-	for _, p := range paths {
-		//nolint:gosec // G304: static predefined paths
-		if data, err := os.ReadFile(filepath.Clean(p)); err == nil {
-			_, _ = rw.Write(data)
-			return
-		}
-	}
-	// Fallback CDN redirect
-	http.Redirect(rw, r, "https://unpkg.com/htmx.org@1.9.12/dist/htmx.min.js", http.StatusTemporaryRedirect)
+	rw.Header().Set("Cache-Control", "public, max-age=86400")
+	_, _ = rw.Write(EmbeddedHTMXJS)
+}
+
+func (w *WebServer) handleMetrics(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	metrics.WriteVCSMetrics(rw, w.svc.MetricsSnapshot())
 }
 
 func (w *WebServer) handleWebSocket(rw http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(rw, r, nil)
+	conn, err := w.upgrader.Upgrade(rw, r, nil)
 	if err != nil {
 		return
 	}
@@ -284,7 +296,7 @@ func (w *WebServer) handleUIRadioChannels(rw http.ResponseWriter, r *http.Reques
 		<div class="ch-header">
 			<div>
 				<div class="ch-freq">{{.Frequency}}</div>
-				<div class="ch-name">{{.Name}} ({{.Role}})</div>
+				<div class="ch-name">{{.Name}} ({{.ActiveRole}}){{if .BSSGroup}} &bull; BSS:{{.BSSGroup}}{{if .BSSSelected}} ★{{end}}{{end}}{{if .CoupledGroup}} &bull; Coupled:{{.CoupledGroup}}{{end}}</div>
 			</div>
 			<span class="state-badge state-{{.State}}">{{.State}}</span>
 		</div>
@@ -292,7 +304,7 @@ func (w *WebServer) handleUIRadioChannels(rw http.ResponseWriter, r *http.Reques
 		<div class="ch-indicators">
 			<div class="indicator-light">
 				<div class="lamp ptt {{if .PTTActive}}active{{end}}"></div>
-				<span>PTT</span>
+				<span>PTT{{if .PTTActive}} ({{.PTTType}}){{end}}</span>
 			</div>
 			<div class="indicator-light">
 				<div class="lamp squ {{if .SQUActive}}active{{end}}"></div>
@@ -305,6 +317,8 @@ func (w *WebServer) handleUIRadioChannels(rw http.ResponseWriter, r *http.Reques
 			<div>Tx Timing: <span class="val">{{printf "%.2f" .TxJitterMs}} ms</span></div>
 			<div>Packets: <span class="val">Rx {{.RxPackets}} / Tx {{.TxPackets}}</span></div>
 			<div>Loss Rate: <span class="val">{{printf "%.1f" .LossRatePct}}%</span></div>
+			<div>JB Late Drop: <span class="val">{{.JitterDroppedLate}}</span></div>
+			<div>R2S KA: <span class="val">Rx {{.R2SKeepalivesRx}} / Tx {{.R2SKeepalivesTx}}</span></div>
 		</div>
 
 		<div class="control-row">
@@ -329,9 +343,24 @@ func (w *WebServer) handleUIRadioChannels(rw http.ResponseWriter, r *http.Reques
 					ontouchend="handlePTTStop('{{.ID}}')">
 					PUSH TO TALK (PTT)
 				</button>
+				<div style="display:flex; gap:0.4rem; margin-top:0.4rem;">
+					<button class="btn-secondary" style="flex:1; font-size:0.75rem;"
+						onmousedown="handlePTTStart('{{.ID}}', 'priority')" onmouseup="handlePTTStop('{{.ID}}')">
+						⚡ Priority PTT
+					</button>
+					<button class="btn-danger" style="flex:1; font-size:0.75rem;"
+						onmousedown="handlePTTStart('{{.ID}}', 'emergency')" onmouseup="handlePTTStop('{{.ID}}')">
+						🚨 Emergency PTT
+					</button>
+				</div>
 				<button id="voice-btn-{{.ID}}" class="btn-primary" style="width:100%; margin-top: 0.4rem;" onclick="triggerVoiceTransmission('{{.ID}}')">
 					🗣️ Send ATC Voice (Speech TX)
 				</button>
+				{{if .StandbyGRSSIPURI}}
+				<button class="btn-secondary" style="width:100%; margin-top: 0.4rem;" onclick="handleFailoverChannel('{{.ID}}')">
+					🔄 Switch Main / Standby ({{.ActiveRole}})
+				</button>
+				{{end}}
 				<button class="btn-secondary" style="width:100%; margin-top: 0.4rem;" onclick="fetch('/api/radio/disconnect?id={{.ID}}', {method:'POST'})">
 					Disconnect
 				</button>
@@ -374,12 +403,20 @@ func (w *WebServer) handleUITelephony(rw http.ResponseWriter, r *http.Request) {
 	<div class="card glass">
 		<div class="card-header">
 			<h3>Active Telephony Call</h3>
-			<span class="state-badge {{if .Phone.Active}}state-connected{{else}}state-disconnected{{end}}">
+			<span class="state-badge {{if .Phone.Active}}state-connected{{else if .Phone.Ringing}}state-receiving{{else}}state-disconnected{{end}}">
 				{{.Phone.State}}
 			</span>
 		</div>
 		<div class="card-body">
-			{{if .Phone.Active}}
+			{{if .Phone.Ringing}}
+				<div class="alert" style="margin-bottom: 1rem; border: 1px solid var(--color-amber); padding: 0.75rem; border-radius: 6px;">
+					<strong>🔔 Incoming Call:</strong> {{.Phone.IncomingCaller}}
+				</div>
+				<div style="display:flex; gap:0.5rem;">
+					<button class="btn-primary" style="flex:1;" onclick="handleIncomingAnswer()">📞 Answer</button>
+					<button class="btn-danger" style="flex:1;" onclick="handleIncomingReject()">✖ Reject</button>
+				</div>
+			{{else if .Phone.Active}}
 				<div style="margin-bottom: 1rem;">
 					<div><strong>Target:</strong> {{.Phone.Target}}</div>
 					<div><strong>Mode:</strong> <span class="tag-mono">{{.Phone.Mode}}</span></div>
@@ -441,7 +478,7 @@ func (w *WebServer) handleUIRecordings(rw http.ResponseWriter, r *http.Request) 
 				<tr>
 					<td>{{.Timestamp.Format "2006-01-02 15:04:05"}}</td>
 					<td><span class="tag">{{.Type}}</span></td>
-					<td>{{.Channel}}</td>
+					<td>{{.Channel}}{{if .Frequency}} <small class="muted">({{.Frequency}})</small>{{end}}</td>
 					<td>{{.DurationStr}}</td>
 					<td>{{printf "%.1f" (div .SizeBytes 1024)}} KB</td>
 					<td>
@@ -564,7 +601,40 @@ func (w *WebServer) handleRadioJitterBuffer(rw http.ResponseWriter, r *http.Requ
 }
 
 func (w *WebServer) handleRadioVolume(rw http.ResponseWriter, r *http.Request) {
-	// Handled client-side Web Audio or state
+	rw.WriteHeader(http.StatusOK)
+}
+
+func (w *WebServer) handleRadioFailover(rw http.ResponseWriter, r *http.Request) {
+	chID := r.URL.Query().Get("id")
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	if err := w.svc.FailoverChannel(ctx, chID); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rw.WriteHeader(http.StatusOK)
+}
+
+func (w *WebServer) handleRadioCouple(rw http.ResponseWriter, r *http.Request) {
+	groupID := r.URL.Query().Get("group")
+	raw := r.URL.Query().Get("channels")
+	var chIDs []string
+	for _, s := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			chIDs = append(chIDs, trimmed)
+		}
+	}
+	if err := w.svc.CoupleChannels(groupID, chIDs); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rw.WriteHeader(http.StatusOK)
+}
+
+func (w *WebServer) handleRadioUncouple(rw http.ResponseWriter, r *http.Request) {
+	groupID := r.URL.Query().Get("group")
+	w.svc.UncoupleChannels(groupID)
 	rw.WriteHeader(http.StatusOK)
 }
 
@@ -602,12 +672,32 @@ func (w *WebServer) handleTelephonyHangup(rw http.ResponseWriter, r *http.Reques
 	rw.WriteHeader(http.StatusOK)
 }
 
+func (w *WebServer) handleTelephonyAnswer(rw http.ResponseWriter, r *http.Request) {
+	if err := w.svc.AnswerIncomingCall(); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rw.WriteHeader(http.StatusOK)
+}
+
+func (w *WebServer) handleTelephonyReject(rw http.ResponseWriter, r *http.Request) {
+	if err := w.svc.RejectIncomingCall(); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	rw.WriteHeader(http.StatusOK)
+}
+
 func (w *WebServer) handleRecordingAudio(rw http.ResponseWriter, r *http.Request) {
 	filePath := r.URL.Query().Get("file")
-	cleanPath := filepath.Clean(filePath)
+	safePath, err := security.SafeFilePath(w.recorder.OutputDir(), filePath)
+	if err != nil {
+		http.Error(rw, "invalid recording path", http.StatusBadRequest)
+		return
+	}
 
-	//nolint:gosec // G304: user-requested audio recording file
-	data, err := os.ReadFile(cleanPath)
+	//nolint:gosec // G304: path validated inside recorder OutputDir via security.SafeFilePath
+	data, err := os.ReadFile(safePath)
 	if err != nil {
 		http.Error(rw, "file not found", http.StatusNotFound)
 		return
@@ -664,6 +754,52 @@ func (w *WebServer) handlePCAPWAV(rw http.ResponseWriter, r *http.Request) {
 	rw.Header().Set("Content-Type", "audio/wav")
 	rw.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	_, _ = rw.Write(data)
+}
+
+func (w *WebServer) handlePCAPCaptureStart(rw http.ResponseWriter, r *http.Request) {
+	w.svc.StartLiveCapture()
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(w.svc.LiveCaptureStatus())
+}
+
+func (w *WebServer) handlePCAPCaptureStop(rw http.ResponseWriter, r *http.Request) {
+	w.svc.StopLiveCapture()
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(w.svc.LiveCaptureStatus())
+}
+
+func (w *WebServer) handlePCAPCaptureStatus(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(w.svc.LiveCaptureStatus())
+}
+
+func (w *WebServer) handlePCAPCaptureDownload(rw http.ResponseWriter, r *http.Request) {
+	data, err := w.svc.ExportLivePCAP()
+	if err != nil {
+		http.Error(rw, err.Error(), http.StatusNotFound)
+		return
+	}
+	rw.Header().Set("Content-Type", "application/vnd.tcpdump.pcap")
+	rw.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="aerovoice-live-%s.pcap"`, time.Now().Format("20060102-150405")))
+	rw.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = rw.Write(data)
+}
+
+func (w *WebServer) handlePCAPCaptureAnalyze(rw http.ResponseWriter, r *http.Request) {
+	report, err := w.svc.AnalyzeLivePCAP()
+	if err != nil {
+		rw.Header().Set("Content-Type", "application/json")
+		rw.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(rw).Encode(map[string]string{"error": err.Error()})
+		return
+	}
+
+	w.lastPCAPMu.Lock()
+	w.lastPCAPWAV = report.RestoredWAVData
+	w.lastPCAPMu.Unlock()
+
+	rw.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(rw).Encode(report)
 }
 
 func (w *WebServer) handleManual(rw http.ResponseWriter, r *http.Request) {

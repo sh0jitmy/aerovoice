@@ -1,6 +1,6 @@
 # Makefile for Go Development & Custom Skills Management
 
-.PHONY: help check install install-agents install-all self-eval generate test fmt lint tidy vulncheck build vcs-build grs-build vcs-run grs-run aerovoice-test build-windows build-cross vcs-frontend-e2e demo demo-vcs release-check release-snapshot license-check license-add clean publish-pr ai-pr
+.PHONY: help check install install-agents install-all self-eval generate test fmt lint tidy vulncheck build vcs-build grs-build check-build vcs-run grs-run grs-multi-run aerovoice-test build-windows build-cross vcs-frontend-e2e demo demo-vcs release-check release-snapshot license-check license-add clean publish-pr ai-pr
 
 help:
 	@echo "Available commands:"
@@ -61,7 +61,7 @@ vulncheck:
 test:
 	@bash scripts/check_coverage.sh
 
-build: vcs-build grs-build
+build: vcs-build grs-build check-build
 
 vcs-build:
 	@echo "==> Building Aerovoice VCS Console..."
@@ -73,6 +73,11 @@ grs-build:
 	@mkdir -p bin
 	@go build -v -o bin/grs-emulator ./cmd/grs-emulator
 
+check-build:
+	@echo "==> Building Aerovoice ED-137C Conformance CLI..."
+	@mkdir -p bin
+	@go build -v -o bin/aerovoice-check ./cmd/aerovoice-check
+
 vcs-run:
 	@echo "==> Starting Aerovoice VCS Console on http://127.0.0.1:8082..."
 	@go run ./cmd/vcs -config configs/vcs.yaml
@@ -80,6 +85,10 @@ vcs-run:
 grs-run:
 	@echo "==> Starting Aerovoice GRS Emulator on http://127.0.0.1:8081..."
 	@go run ./cmd/grs-emulator -config configs/grs.yaml
+
+grs-multi-run:
+	@echo "==> Starting Multi-GRS Emulator (TWR Main/Standby + APP Radar)..."
+	@go run ./cmd/grs-emulator -config configs/grs-multi.yaml
 
 demo-vcs:
 	@echo "==> Launching Aerovoice VCS & GRS Interactive 2-Screen Demo..."

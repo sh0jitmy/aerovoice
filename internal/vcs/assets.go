@@ -159,11 +159,20 @@ const IndexHTML = `<!DOCTYPE html>
                         <h3>Post-Mortem VoIP PCAP Diagnostic Engine</h3>
                     </div>
                     <div class="card-body">
+                        <div style="display:flex; gap:0.5rem; flex-wrap:wrap; align-items:center; margin-bottom:1rem; padding:0.75rem; background:rgba(0,0,0,0.25); border-radius:8px;">
+                            <strong style="margin-right:0.5rem;">📡 Live Capture:</strong>
+                            <button id="btn-cap-start" class="btn-primary" onclick="startLiveCapture()">⏺ Start Capture</button>
+                            <button id="btn-cap-stop" class="btn-secondary" onclick="stopLiveCapture()">⏹ Stop</button>
+                            <button class="btn-neon-small" onclick="analyzeLiveCapture()">🔬 Analyze Live Buffer</button>
+                            <a href="/api/pcap/capture/download" class="btn-secondary" style="text-decoration:none; padding:0.4rem 0.75rem;">⬇ Download .pcap</a>
+                            <span id="live-cap-status" class="tag-mono" style="margin-left:auto;">Idle (0 pkts)</span>
+                        </div>
+
                         <div class="upload-zone" id="upload-zone" onclick="document.getElementById('pcap-file-input').click()">
                             <input type="file" id="pcap-file-input" accept=".pcap,.pcapng" style="display:none;" onchange="handlePCAPUpload(this)">
                             <div class="upload-icon">&#128190;</div>
-                            <h4>Click or Drag & Drop PCAP File Here</h4>
-                            <p class="muted">Supports pure Go Wireshark PCAP parsing, ED-137 header extension extraction, jitter & loss calculations, and WAV extraction.</p>
+                            <h4>Click or Drag & Drop PCAP / PCAPNG File Here</h4>
+                            <p class="muted">Supports pure Go Wireshark PCAP &amp; PCAPNG parsing (Ethernet, Loopback, Linux SLL), ED-137 header extension extraction, jitter &amp; loss calculations, and WAV extraction.</p>
                         </div>
 
                         <div id="pcap-results" style="display:none; margin-top: 1.5rem;">
@@ -1192,7 +1201,55 @@ function setupKeyboardPTT() {
     });
 }
 
-// PCAP Upload Handler
+// PCAP Upload & Live Capture Handlers
+async function startLiveCapture() {
+    const resp = await fetch('/api/pcap/capture/start', { method: 'POST' });
+    if (resp.ok) {
+        const st = await resp.json();
+        const el = document.getElementById('live-cap-status');
+        if (el) el.innerText = 'Recording (' + st.packet_count + ' pkts)';
+    }
+}
+
+async function stopLiveCapture() {
+    const resp = await fetch('/api/pcap/capture/stop', { method: 'POST' });
+    if (resp.ok) {
+        const st = await resp.json();
+        const el = document.getElementById('live-cap-status');
+        if (el) el.innerText = 'Stopped (' + st.packet_count + ' pkts)';
+    }
+}
+
+async function analyzeLiveCapture() {
+    const resDiv = document.getElementById('pcap-results');
+    resDiv.style.display = 'block';
+    resDiv.innerHTML = '<div class="loading-spinner">Analyzing Live Capture...</div>';
+    try {
+        const resp = await fetch('/api/pcap/capture/analyze', { method: 'POST' });
+        const report = await resp.json();
+        if (resp.status !== 200) {
+            resDiv.innerHTML = '<div class="alert danger">Error: ' + (report.error || 'No packets captured') + '</div>';
+            return;
+        }
+        renderPCAPReport(report);
+    } catch (err) {
+        resDiv.innerHTML = '<div class="alert danger">Live analysis failed: ' + err.message + '</div>';
+    }
+}
+
+function handleFailoverChannel(channelID) {
+    fetch('/api/radio/failover?id=' + encodeURIComponent(channelID), { method: 'POST' });
+}
+
+function handleIncomingAnswer() {
+    initWebAudio();
+    fetch('/api/telephony/answer', { method: 'POST' });
+}
+
+function handleIncomingReject() {
+    fetch('/api/telephony/reject', { method: 'POST' });
+}
+
 async function handlePCAPUpload(input) {
     const file = input.files[0];
     if (!file) return;

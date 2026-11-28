@@ -29,8 +29,13 @@ import (
 	"github.com/sh0jitmy/aerovoice/internal/version"
 )
 
+type runningStation struct {
+	svc *grs.Service
+	web *grs.WebServer
+}
+
 func main() {
-	configPath := flag.String("config", "configs/grs.yaml", "Path to GRS configuration YAML")
+	configPath := flag.String("config", "configs/grs.yaml", "Path to GRS configuration YAML (single or multi-station)")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -53,32 +58,49 @@ func main() {
 		os.Exit(1)
 	}
 
-	svc, err := grs.NewService(cfg)
-	if err != nil {
-		slog.Error("Failed to initialize GRS service", "error", err)
-		os.Exit(1)
-	}
-	defer func() { _ = svc.Close() }()
+	stations := cfg.StationConfigs()
+	running := make([]runningStation, 0, len(stations))
+	defer func() {
+		for _, rs := range running {
+			_ = rs.web.Close()
+			_ = rs.svc.Close()
+		}
+	}()
 
-	webSvr, err := grs.NewWebServer(svc, cfg.GRS.WebHost, cfg.GRS.WebPort)
-	if err != nil {
-		slog.Error("Failed to start GRS Web Console", "error", err)
-		os.Exit(1)
-	}
-	defer func() { _ = webSvr.Close() }()
+	for _, st := range stations {
+		stCfg := &config.GRSConfig{
+			GRS:      st,
+			Security: cfg.Security,
+		}
+		svc, err := grs.NewService(stCfg)
+		if err != nil {
+			slog.Error("Failed to initialize GRS service", "station", st.StationName, "error", err)
+			os.Exit(1)
+		}
 
-	if err := webSvr.Start(); err != nil {
-		slog.Error("Failed to launch GRS Web server", "error", err)
-		os.Exit(1)
-	}
+		webSvr, err := grs.NewWebServer(svc, st.WebHost, st.WebPort)
+		if err != nil {
+			_ = svc.Close()
+			slog.Error("Failed to start GRS Web Console", "station", st.StationName, "error", err)
+			os.Exit(1)
+		}
 
-	slog.Info("GRS Emulator operational",
-		"station", cfg.GRS.StationName,
-		"frequency", cfg.GRS.Frequency,
-		"web_url", fmt.Sprintf("http://%s:%d", cfg.GRS.WebHost, cfg.GRS.WebPort),
-		"sip_port", cfg.GRS.SIPPort,
-		"rtp_port", cfg.GRS.RTPPort,
-	)
+		if err := webSvr.Start(); err != nil {
+			_ = webSvr.Close()
+			_ = svc.Close()
+			slog.Error("Failed to launch GRS Web server", "station", st.StationName, "error", err)
+			os.Exit(1)
+		}
+
+		running = append(running, runningStation{svc: svc, web: webSvr})
+		slog.Info("GRS Emulator operational",
+			"station", st.StationName,
+			"frequency", st.Frequency,
+			"web_url", fmt.Sprintf("http://%s:%d", st.WebHost, st.WebPort),
+			"sip_port", st.SIPPort,
+			"rtp_port", st.RTPPort,
+		)
+	}
 
 	// Wait for OS shutdown signal
 	sigCh := make(chan os.Signal, 1)

@@ -1,0 +1,54 @@
+# Multi-GRS Station Configuration (TWR Main + TWR Standby + APP Radar)
+# Launch with: go run ./cmd/grs-emulator -config configs/grs-multi.yaml
+
+stations:
+  - station_name: "GRS-TWR-Main"
+    frequency: "118.100 MHz"
+    sip_host: "127.0.0.1"
+    sip_port: 5070
+    rtp_host: "127.0.0.1"
+    rtp_port: 20000
+    web_host: "0.0.0.0"
+    web_port: 8081
+    default_ptime: 10
+    audio_source: "pilot_voice"
+    vcs_sip_uri: "sip:101@127.0.0.1:5060"
+    sqi: 95
+    tx_timeout_seconds: 60
+    telephone:
+      auto_answer: true
+      auto_answer_mode: "tone_1khz"
+
+  - station_name: "GRS-TWR-Standby"
+    frequency: "118.100 MHz"
+    sip_host: "127.0.0.1"
+    sip_port: 5071
+    rtp_host: "127.0.0.1"
+    rtp_port: 20010
+    web_host: "0.0.0.0"
+    web_port: 8083
+    default_ptime: 10
+    audio_source: "pilot_voice_ja"
+    vcs_sip_uri: "sip:101@127.0.0.1:5060"
+    sqi: 80
+    tx_timeout_seconds: 60
+    telephone:
+      auto_answer: true
+      auto_answer_mode: "tone_1khz"
+
+  - station_name: "GRS-APP-Radar"
+    frequency: "120.500 MHz"
+    sip_host: "127.0.0.1"
+    sip_port: 5072
+    rtp_host: "127.0.0.1"
+    rtp_port: 20020
+    web_host: "0.0.0.0"
+    web_port: 8084
+    default_ptime: 20
+    audio_source: "tone_1khz"
+    vcs_sip_uri: "sip:101@127.0.0.1:5060"
+    sqi: 90
+    tx_timeout_seconds: 60
+    telephone:
+      auto_answer: true
+      auto_answer_mode: "tone_1khz"

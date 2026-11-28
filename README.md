@@ -1,7 +1,7 @@
 # Aerovoice - EUROCAE ED-137C Radio & Telephony Verification Suite
 
 [![CI](https://github.com/sh0jitmy/aerovoice/actions/workflows/ci.yml/badge.svg)](https://github.com/sh0jitmy/aerovoice/actions/workflows/ci.yml)
-[![Go Version](https://img.shields.io/badge/Go-1.24-00ADD8?style=flat&logo=go)](https://golang.org)
+[![Go Version](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat&logo=go)](https://golang.org)
 [![EUROCAE ED-137C](https://img.shields.io/badge/EUROCAE-ED--137C-0284c7)](https://www.eurocae.net)
 [![GitHub Pages](https://img.shields.io/badge/GitHub_Pages-E2E_Reports-brightgreen?logo=github)](https://sh0jitmy.github.io/aerovoice/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
@@ -36,29 +36,33 @@ All E2E test results, visual screenshots, and verification metrics are automatic
 ## 🚀 Key Features
 
 ### 1. Aeronautical Radio (EUROCAE ED-137C Volume 1)
-- **SIP/SDP Call Control**: RFC 3261 and RFC 4566 compliant radio session establishment supporting both `a=ptime:10` and `a=ptime:20`, with G.711 A-law and μ-law negotiation.
-- **ED-137 RTP Header Extensions**: Profile `0x0167` encoding and decoding for PTT Type (Normal / Priority / Emergency), PTT-ID, Downlink Squelch (SQU), and Signal Quality Index (SQI 0–100).
-- **Web Audio API & 60 FPS Canvas FFT**: Real-time 8 kHz sampling in the browser rendering an audio spectrum (0–4 kHz) and responsive VU meter. Displays speech formants from realistic aviation English ("Radio check, radio check...") and Japanese test phrases.
+- **ED-137C SIP/SDP Call Control & R2S Keepalive**: RFC 3261 / RFC 4566 / ED-137C compliant negotiation (`WG67-Version: radio.02`, `a=type:Radio`, `a=bss:RSSI`, `a=txrxmode`, `a=R2S-KeepAlivePeriod`, `a=R2S-KeepAliveMultiplier`, `a=fid`, optional SIPS/TLS & SRTP `RTP/SAVP`) with idle R2S keepalive packets.
+- **ED-137 RTP Header Extensions & TLV Features**: Profile `0x0167` encoding and decoding for PTT Type (Normal / Priority / Emergency / Test), PTT-ID, Downlink Squelch (SQU), Signal Quality Index (SQI 0–100), SCT/PTT-Mute flags, and TLV Additional Features (BSS, CLIMAX, SELCAL).
+- **PTT Priority Arbitration, Stuck-Mic Protection & Frequency Coupling**: GRS arbitrates competing controllers (`Emergency > Priority > Normal`), VCS supports multi-channel frequency coupling (simultaneous TX across coupled channels) and configurable Tx timeout (Stuck-Mic auto-release).
+- **Main/Standby Auto-Failover & Best Signal Selection (BSS)**: Automatic or manual Main ↔ Standby GRS failover tied to Supervision/R2S health, plus highest-SQI BSS receiver selection and multi-station GRS launcher (`configs/grs-multi.yaml`).
+- **Web Audio API & 60 FPS Canvas FFT**: Real-time 8 kHz sampling in the browser rendering an audio spectrum (0–4 kHz) and responsive VU meter with 100% offline embedded `htmx.min.js` (`//go:embed`).
 - **Acoustic Silence Control (Audio ON / OFF)**: Fully suspends the Web Audio `AudioContext` and microphone media stream when Audio is OFF, eliminating background speaker hiss and microphone loopback.
-- **Dynamic Jitter Buffer & Scheduled Playout**: Precise FIFO scheduling queue preventing audio crackling or overlapping packets, with real-time buffer depth adjustments between 10 ms and 120 ms.
+- **Active Dynamic Jitter Buffer Playout**: Time-paced `JitterBuffer` reordering and playout pipeline with talkspurt re-anchoring, real-time 10 ms – 120 ms slider depth tuning, and late-packet drop telemetry.
 
 ### 2. Ground-to-Ground Telephony (EUROCAE ED-137C Volume 2)
-- **Direct Access (DA) Speed Dialing**: One-click full-duplex intercom calls between controller positions.
+- **Direct Access (DA) Bidirectional Calling**: One-click full-duplex intercom calls plus incoming call (`180 Ringing`) handling on VCS with Answer / Reject controls (or configurable auto-answer).
 - **Multi-Language Speech Test Calls**: Automated English ATC speech ("This is an ED-137 telephone quality test...") and Japanese speech playback for clear voice intelligibility assessment.
-- **1 kHz Pure Tone Call**: 1000 Hz sinusoidal test tone for line continuity and acoustic distortion validation.
-- **300 ms Echo Loopback Call**: Transmits received audio back to the caller delayed by 300 ms for self-monitoring.
+- **1 kHz Pure Tone & 300 ms Echo Loopback Calls**: Line continuity, acoustic distortion validation, and 300 ms loopback self-monitoring.
 
-### 3. Legal Recording & Archiving (EUROCAE ED-137C Volume 4)
-- **Automated WAV Catalog**: Captures all PTT transmissions, SQU downlinks, and telephony calls into timestamped 8 kHz 16-bit Linear PCM WAV files.
-- **Browser Inline Playback**: Listen to recordings directly in the browser or download them for external audit.
+### 3. Legal Recording & SIPREC (EUROCAE ED-137C Volume 4)
+- **Automated WAV + JSON Sidecar Catalog**: Captures PTT transmissions, SQU downlinks, and telephony calls into 8 kHz 16-bit PCM WAV files paired with ED-137 Vol.4 JSON metadata sidecars (frequency, peers, PTT/SQU event timeline, SQI, loss rate).
+- **SIPREC (RFC 7866) Client**: Optional Session Recording Client (SRC) transmitting `multipart/mixed` (`application/sdp` + `application/rs-metadata+xml`) INVITEs to a configured SRS (`recording.siprec_srs_uri`).
 
-### 4. Station Supervision (EUROCAE ED-137C Volume 5)
-- **SIP OPTIONS Keepalive**: Automated 5-second background ping to GRS endpoints, measuring millisecond-level round-trip time (RTT) and reporting station online/offline health.
-- **Fault Injection Simulation**: Simulate station outages via GRS "Silent Drop" to observe VCS failover detection.
+### 4. Station Supervision, Observability & Security (ED-137C Volume 5)
+- **SIP OPTIONS Keepalive & Auto-Failover**: Background SIP OPTIONS health checks with RTT tracking and automatic Main → Standby channel failover.
+- **Prometheus `/metrics` & Go 1.27 `goroutineleak` Diagnostics**: Zero-dependency `/metrics` endpoint on VCS & GRS plus opt-in loopback-only `/debug/pprof/goroutineleak`.
+- **Hardened Network Security**: Configurable Bearer Token / Basic Auth middleware, WebSocket `CheckOrigin` validation, recording path traversal protection, and SIPS (TLS) / SRTP configuration.
 
-### 5. Post-Incident PCAP Analyzer
-- **In-Browser Wireshark Alternative**: Drag and drop `.pcap` capture files to inspect SIP signaling and ED-137 RTP packets.
-- **Waveform Reconstruction**: Reassembles G.711 RTP payloads from capture files into playable WAV audio.
+### 5. Post-Incident PCAP / PCAPNG Analyzer & Live Capture
+- **In-Browser Wireshark Alternative**: Drag and drop `.pcap` or `.pcapng` files (supporting Ethernet, macOS BSD Loopback `lo0`, Linux SLL, IPv4/IPv6) or record directly from VCS with one-click **Live Capture** to decode SIP/ED-137 RTP/R2S headers and restore WAV waveforms.
+
+### 6. Headless ED-137C Conformance CLI (`bin/aerovoice-check`)
+- **Automated Interoperability Suite**: Run `bin/aerovoice-check -target sip:radio@127.0.0.1:5070 -junit report.xml -json report.json` in CI/CD or vendor acceptance testing to verify OPTIONS, INVITE/SDP, PTT TX, R2S Keepalive, and BYE teardown without a browser.
 
 ---
 

@@ -497,8 +497,21 @@ GRS 局が送受信した全プロトコルイベント（SIP, ED-137, RTP）の
 
 ### Q6. 録音の最大時間と最大件数はいくつですか？ストレージが枯渇する心配はありませんか？
 - **解説**:
-  - **最大録音時間**: デフォルトで **1件あたり最大5分（300秒）** に制限されています。PTT を長時間押しっぱなしにした場合でも 5 分で安全に頭打ちとなり、正常な WAV ファイルとして保存されます。
-  - **最大保存件数**: デフォルトで **最大 100 件** です。上限に達すると、最も古い録音ファイルが自動的に削除（FIFO 自動ローテーション）されるため、ディスク容量が無制限に膨らむことはありません。
+  - **最大録音時間**: デフォルトで **1件あたり最大5分（300秒）** に制限されています。PTT を長時間押しっぱなしにした場合でも 5 分で安全に頭打ちとなり、正常な WAV ファイルおよび ED-137 Vol.4 準拠 JSON サイドカーメタデータ（`.json`）として保存されます。
+  - **最大保存件数**: デフォルトで **最大 100 件** です。上限に達すると、最も古い録音ファイル（WAV＋JSON）が自動的に削除（FIFO 自動ローテーション）されるため、ディスク容量が無制限に膨らむことはありません。
   - **最大ストレージ占有量**: PCM 8kHz 16-bit モノラル（約16KB/秒）基準で、1件5分＝約4.8MB。100件すべてが5分間フル録音だった場合でも **最大約480MB** であり、一般的な環境で500MB以内に安全に収まります。
-  - **変更方法**: `configs/vcs.yaml` の `recording.max_recordings`（上限1,000件）や `recording.max_duration_seconds`（上限1,800秒=30分）、または環境変数 `AEROVOICE_VCS_REC_MAX_RECORDINGS`, `AEROVOICE_VCS_REC_MAX_DURATION_SECONDS` で任意に調整可能です。
+  - **変更方法**: `configs/vcs.yaml` の `recording.max_recordings`（上限1,000件）や `recording.max_duration_seconds`（上限1,800秒=30分）、`recording.siprec_srs_uri`（SIPREC 外部送信先）、または環境変数 `AEROVOICE_VCS_REC_MAX_RECORDINGS`, `AEROVOICE_VCS_REC_MAX_DURATION_SECONDS`, `AEROVOICE_SIPREC_SRS_URI` で調整可能です。
+
+---
+
+## 6. 拡張機能・CLI 適合試験・可観測性・セキュリティガイド
+
+- **マルチ GRS 一括起動**: `make grs-multi-run`（`configs/grs-multi.yaml`）で TWR Main / TWR Standby / APP Radar の 3 局を単一プロセスで同時起動できます。
+- **Main/Standby フェイルオーバー & BSS 最良信号選択**: `standby_grs_sip_uri` と `auto_failover: true` を設定すると、Supervision オフライン検知や R2S Keepalive タイムアウト時に自動で Standby 局へ切り替わります。複数チャンネルに同一 `bss_group` を設定すると SQI が最も高い受信音声を自動選択します。
+- **PTT 優先調停 & 周波数カップリング**: VCS チャンネルカードの `Priority PTT` / `Emergency PTT` ボタンで高優先送信が可能です。`POST /api/radio/couple?group=twr-app&channels=ch-twr,ch-app` で複数周波数の同時送信カップリングを行えます。
+- **着信通話応答**: GRS 側の「Call VCS」から発信された着信は VCS の Telephony タブにリンギング表示され、`Answer` / `Reject` で応答・拒否できます。
+- **ライブ PCAP キャプチャ & PCAPNG 解析**: VCS の PCAP Analyzer タブ上部の **Start Capture** → 通信実施 → **Stop** → **Analyze Live Buffer**（または **Download `.pcap`**）で外部ツールなしにパケット診断できます。`.pcapng` および macOS `lo0` Loopback キャプチャにも対応しています。
+- **CLI ヘッドレス適合試験**: `make check-build && ./bin/aerovoice-check -target sip:radio@127.0.0.1:5070 -junit conformance.xml -json conformance.json` で外部 GRS に対する ED-137C 適合試験を自動実行できます。
+- **Prometheus `/metrics` & Go 1.27 `goroutineleak` 診断**: VCS (`:8082/metrics`) / GRS (`:8081/metrics`) でメトリクスを公開します。`AEROVOICE_ENABLE_PPROF=true` を有効にするとループバック接続限定で `/debug/pprof/goroutineleak` を参照可能です。
+- **セキュリティ設定**: LAN 公開時は `security.auth_token`（`AEROVOICE_AUTH_TOKEN`）、`security.basic_user`/`basic_pass`、`security.allowed_origins`、および `sip_transport: tls` / `srtp_enabled: true` を設定してください。
 
