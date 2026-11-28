@@ -3,7 +3,7 @@ module github.com/sh0jitmy/aerovoice
 go 1.27.4
 
 require (
-	github.com/emiago/sipgo v1.7.2
+	github.com/emiago/sipgo v1.7.4
 	github.com/google/gopacket v1.1.19
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/pion/rtp/v2 v2.0.0
