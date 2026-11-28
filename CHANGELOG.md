@@ -1,5 +1,16 @@
 # Changelog
 
+## [v0.0.6](https://github.com/sh0jitmy/aerovoice/compare/v0.0.5...v0.0.6) - 2026-11-28
+
+- chore: bump Go version to 1.26.10 and apply Effective Go refactoring by @sh0jitmy in https://github.com/sh0jitmy/aerovoice/pull/28
+- ci(deps): bump the github-actions group with 2 updates by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/30
+- ci(deps): bump Songmu/tagpr from 1.21.3 to 1.21.4 in the github-actions group by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/31
+- build(deps): bump github.com/emiago/sipgo from 1.6.0 to 1.7.2 in the minor-and-patch group by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/32
+- ci(deps): bump Songmu/tagpr from 1.21.4 to 1.22.0 in the github-actions group by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/33
+- feat: add ED-137C conformance suite, multi-GRS configs, and SIPREC supports by @sh0jitmy in https://github.com/sh0jitmy/aerovoice/pull/36
+- build(deps): bump github.com/emiago/sipgo from 1.7.2 to 1.7.4 in the minor-and-patch group across 1 directory by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/34
+- ci(deps): bump actions/setup-go from 7.0.0 to 7.1.0 in the github-actions group by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/35
+
 ## [v0.0.5](https://github.com/sh0jitmy/aerovoice/compare/v0.0.4...v0.0.5) - 2026-10-25
 
 - ci(deps): bump Songmu/tagpr from 1.21.0 to 1.21.1 in the github-actions group by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/22
