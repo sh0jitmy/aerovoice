@@ -274,19 +274,32 @@ Verifies forensic investigation of recorded network traffic.
 
 ---
 
-## 6. Multi-Tier E2E Test Suite & Continuous Integration
+## 6. Multi-Tier E2E Test Suite, Conformance CLI & Observability
 
-To run the automated verification suite:
-
+### Running Automated Verification & Conformance CLI
 ```bash
-# Run unit & coverage test
+# Run unit & coverage test (>= 80% core coverage)
 make test
 
 # Run ED-137 protocol verification suite
 make aerovoice-test
 
+# Launch multi-GRS environment (TWR Main/Standby + APP Radar)
+make grs-multi-run
+
+# Run headless ED-137C conformance CLI against any GRS endpoint
+make check-build
+./bin/aerovoice-check -target sip:radio@127.0.0.1:5070 -junit conformance.xml -json conformance.json
+
 # Run Headless Chrome visual E2E test suite (generates bilingual HTML reports)
 make vcs-frontend-e2e
 ```
+
+### Observability, Live PCAP Capture & Security
+- **Prometheus Metrics**: Scrape `http://127.0.0.1:8082/metrics` (VCS) and `http://127.0.0.1:8081/metrics` (GRS).
+- **Go 1.27 `goroutineleak` Diagnostics**: Enable `security.enable_pprof: true` (or `AEROVOICE_ENABLE_PPROF=true`) to inspect `/debug/pprof/goroutineleak` from loopback (`127.0.0.1` / `::1`) only.
+- **Live PCAP Capture**: In the VCS **PCAP Analyzer** tab, click **Start Capture**, run radio/telephony traffic, then click **Stop** → **Analyze Live Buffer** or **Download `.pcap`**. Both `.pcap` and `.pcapng` (Ethernet, macOS `lo0` Loopback, Linux SLL) are supported.
+- **Incoming Telephony Calls, Failover & Coupling**: Incoming calls trigger a Ringing banner with **Answer / Reject** buttons; channels with `standby_grs_sip_uri` support automatic & manual Main/Standby failover; Priority/Emergency PTT buttons arbitrate competing transmitters; `POST /api/radio/couple?group=twr-app&channels=ch-twr,ch-app` enables simultaneous TX coupling.
+- **Optional Auth & SIPS/SRTP**: Configure `security.auth_token` (`AEROVOICE_AUTH_TOKEN`), `security.basic_user`/`basic_pass`, `security.allowed_origins`, `sip_transport: tls`, and `srtp_enabled: true` in `configs/vcs.yaml` / `configs/grs.yaml`.
 
 All test reports and snapshots are deployed to [GitHub Pages](https://sh0jitmy.github.io/aerovoice/).

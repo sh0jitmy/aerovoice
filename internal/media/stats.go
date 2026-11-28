@@ -48,6 +48,11 @@ type StreamStats struct {
 	// Quality index
 	SQI uint8 `json:"sqi"` // Signal Quality Index (0..100)
 
+	// Jitter buffer metrics
+	JitterDroppedLate uint64 `json:"jitter_dropped_late"`
+	R2SKeepalivesRx   uint64 `json:"r2s_keepalives_rx"`
+	R2SKeepalivesTx   uint64 `json:"r2s_keepalives_tx"`
+
 	// Logging threshold
 	channelName     string
 	lastLogTime     time.Time
@@ -149,19 +154,22 @@ func (s *StreamStats) RecordTxPacket(payloadLen int, expectedTime, actualTime ti
 
 // StreamStatsSnapshot represents an immutable value snapshot of RTP stream metrics.
 type StreamStatsSnapshot struct {
-	PacketsReceived uint64  `json:"packets_received"`
-	BytesReceived   uint64  `json:"bytes_received"`
-	PacketsLost     uint64  `json:"packets_lost"`
-	LossRate        float64 `json:"loss_rate"`
-	RxJitterMs      float64 `json:"rx_jitter_ms"`
-	PeakRxJitterMs  float64 `json:"peak_rx_jitter_ms"`
-	DetectedPtime   int     `json:"detected_ptime"`
-	LastRxSeq       uint16  `json:"last_rx_seq"`
-	PacketsSent     uint64  `json:"packets_sent"`
-	BytesSent       uint64  `json:"bytes_sent"`
-	TxVarianceMs    float64 `json:"tx_variance_ms"`
-	PeakTxVariance  float64 `json:"peak_tx_variance_ms"`
-	SQI             uint8   `json:"sqi"`
+	PacketsReceived   uint64  `json:"packets_received"`
+	BytesReceived     uint64  `json:"bytes_received"`
+	PacketsLost       uint64  `json:"packets_lost"`
+	LossRate          float64 `json:"loss_rate"`
+	RxJitterMs        float64 `json:"rx_jitter_ms"`
+	PeakRxJitterMs    float64 `json:"peak_rx_jitter_ms"`
+	DetectedPtime     int     `json:"detected_ptime"`
+	LastRxSeq         uint16  `json:"last_rx_seq"`
+	PacketsSent       uint64  `json:"packets_sent"`
+	BytesSent         uint64  `json:"bytes_sent"`
+	TxVarianceMs      float64 `json:"tx_variance_ms"`
+	PeakTxVariance    float64 `json:"peak_tx_variance_ms"`
+	SQI               uint8   `json:"sqi"`
+	JitterDroppedLate uint64  `json:"jitter_dropped_late"`
+	R2SKeepalivesRx   uint64  `json:"r2s_keepalives_rx"`
+	R2SKeepalivesTx   uint64  `json:"r2s_keepalives_tx"`
 }
 
 // SetSQI updates Signal Quality Index (0..100).
@@ -171,24 +179,48 @@ func (s *StreamStats) SetSQI(sqi uint8) {
 	s.SQI = sqi
 }
 
+// SetJitterDroppedLate updates the late-packet drop counter from the jitter buffer.
+func (s *StreamStats) SetJitterDroppedLate(dropped uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.JitterDroppedLate = dropped
+}
+
+// IncR2SKeepaliveRx increments received ED-137 R2S keepalive count.
+func (s *StreamStats) IncR2SKeepaliveRx() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.R2SKeepalivesRx++
+}
+
+// IncR2SKeepaliveTx increments transmitted ED-137 R2S keepalive count.
+func (s *StreamStats) IncR2SKeepaliveTx() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.R2SKeepalivesTx++
+}
+
 // Snapshot returns an immutable copy of current stats.
 func (s *StreamStats) Snapshot() StreamStatsSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return StreamStatsSnapshot{
-		PacketsReceived: s.PacketsReceived,
-		BytesReceived:   s.BytesReceived,
-		PacketsLost:     s.PacketsLost,
-		LossRate:        s.LossRate,
-		RxJitterMs:      s.RxJitterMs,
-		PeakRxJitterMs:  s.PeakRxJitterMs,
-		DetectedPtime:   s.DetectedPtime,
-		LastRxSeq:       s.LastRxSeq,
-		PacketsSent:     s.PacketsSent,
-		BytesSent:       s.BytesSent,
-		TxVarianceMs:    s.TxVarianceMs,
-		PeakTxVariance:  s.PeakTxVariance,
-		SQI:             s.SQI,
+		PacketsReceived:   s.PacketsReceived,
+		BytesReceived:     s.BytesReceived,
+		PacketsLost:       s.PacketsLost,
+		LossRate:          s.LossRate,
+		RxJitterMs:        s.RxJitterMs,
+		PeakRxJitterMs:    s.PeakRxJitterMs,
+		DetectedPtime:     s.DetectedPtime,
+		LastRxSeq:         s.LastRxSeq,
+		PacketsSent:       s.PacketsSent,
+		BytesSent:         s.BytesSent,
+		TxVarianceMs:      s.TxVarianceMs,
+		PeakTxVariance:    s.PeakTxVariance,
+		SQI:               s.SQI,
+		JitterDroppedLate: s.JitterDroppedLate,
+		R2SKeepalivesRx:   s.R2SKeepalivesRx,
+		R2SKeepalivesTx:   s.R2SKeepalivesTx,
 	}
 }
 

@@ -135,12 +135,13 @@ func TestRecorder_WAV(t *testing.T) {
 	assert.Equal(t, "RIFF", string(wavData[0:4]))
 	assert.Equal(t, "WAVE", string(wavData[8:12]))
 
-	// Test reloading existing recordings on new Recorder initialization
+	// Test reloading existing recordings on new Recorder initialization (JSON sidecar preserves exact metadata)
 	rec2, err := NewRecorder(tmpDir)
 	require.NoError(t, err)
 	list2 := rec2.Recordings()
 	assert.Len(t, list2, 1)
-	assert.Equal(t, "Audio Recording", list2[0].Type)
+	assert.Equal(t, "Radio PTT (TX)", list2[0].Type)
+	assert.Equal(t, "TWR 118.100MHz", list2[0].Channel)
 }
 
 func TestRecorder_LimitsAndRetention(t *testing.T) {

@@ -18,15 +18,18 @@ package sip
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/emiago/sipgo"
 	"github.com/emiago/sipgo/sip"
+	"github.com/sh0jitmy/aerovoice/internal/ed137"
 )
 
 // ActiveCall represents an established SIP dialog.
@@ -45,14 +48,23 @@ func (c *ActiveCall) Hangup(ctx context.Context) error {
 	return nil
 }
 
+// RawSIPTap captures SIP signaling messages for live PCAP export.
+type RawSIPTap func(srcIP string, srcPort uint16, dstIP string, dstPort uint16, payload []byte)
+
 // SIPNodeConfig holds configuration for a local SIP endpoint.
 type SIPNodeConfig struct {
 	Host          string
 	Port          int
+	Transport     string // "udp" (default), "tcp", "tls"
+	TLSCertFile   string
+	TLSKeyFile    string
 	UserAgentName string
+	WG67Version   string // Default: "radio.02"
+	SendRinging   bool   // Send 180 Ringing provisional response before OnInvite returns
 	OnInvite      func(caller string, recipient string, callID string, sdpOffer []byte) ([]byte, error)
 	OnBye         func(callID string)
 	OnOptions     func(caller string) bool // true to respond 200 OK, false for silent drop
+	OnRawSIP      RawSIPTap
 }
 
 // SIPNode encapsulates SIP UAS server and UAC client.
@@ -69,6 +81,7 @@ type SIPNode struct {
 	optionsCount    uint64
 	lastOptionsTime time.Time
 	activeCalls     map[string]*ActiveCall
+	rawTap          RawSIPTap
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -81,6 +94,28 @@ func NewSIPNode(cfg SIPNodeConfig) (*SIPNode, error) {
 	}
 	if cfg.UserAgentName == "" {
 		cfg.UserAgentName = "Aerovoice-ED137/1.0"
+	}
+	if cfg.Transport == "" {
+		cfg.Transport = "udp"
+	}
+	cfg.Transport = strings.ToLower(cfg.Transport)
+	if cfg.WG67Version == "" {
+		cfg.WG67Version = ed137.WG67VersionRadio
+	}
+
+	var tlsConf *tls.Config
+	if cfg.Transport == "tls" {
+		if cfg.TLSCertFile == "" || cfg.TLSKeyFile == "" {
+			return nil, fmt.Errorf("SIP TLS transport requires tls_cert_file and tls_key_file")
+		}
+		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load SIP TLS keypair: %w", err)
+		}
+		tlsConf = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
 	}
 
 	ua, err := sipgo.NewUA(
@@ -119,6 +154,7 @@ func NewSIPNode(cfg SIPNodeConfig) (*SIPNode, error) {
 		contactHdr:  contactHdr,
 		dialogs:     sipgo.NewDialogClientCache(client, contactHdr),
 		activeCalls: make(map[string]*ActiveCall),
+		rawTap:      cfg.OnRawSIP,
 		ctx:         ctx,
 		cancel:      cancel,
 	}
@@ -129,32 +165,76 @@ func NewSIPNode(cfg SIPNodeConfig) (*SIPNode, error) {
 	server.OnAck(node.handleAck)
 	server.OnOptions(node.handleOptions)
 
-	// Start listening UDP
+	// Start listening on configured transport
 	listenAddr := fmt.Sprintf("%s:%d", cfg.Host, cfg.Port)
 	go func() {
-		if err := server.ListenAndServe(ctx, "udp", listenAddr); err != nil && !errors.Is(err, net.ErrClosed) {
-			slog.Debug("SIP server stopped", "addr", listenAddr, "error", err)
+		var listenErr error
+		if cfg.Transport == "tls" {
+			listenErr = server.ListenAndServeTLS(ctx, "tls", listenAddr, tlsConf)
+		} else {
+			listenErr = server.ListenAndServe(ctx, cfg.Transport, listenAddr)
+		}
+		if listenErr != nil && !errors.Is(listenErr, net.ErrClosed) {
+			slog.Debug("SIP server stopped", "addr", listenAddr, "transport", cfg.Transport, "error", listenErr)
 		}
 	}()
 
 	return node, nil
 }
 
-// Call sends SIP INVITE with SDP offer, awaits 200 OK + SDP answer, and returns ActiveCall.
+// SetRawTap sets or updates the live PCAP signaling tap.
+func (n *SIPNode) SetRawTap(tap RawSIPTap) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.rawTap = tap
+}
+
+func (n *SIPNode) emitTap(srcIP string, srcPort int, dstIP string, dstPort int, payload []byte) {
+	n.mu.RLock()
+	tap := n.rawTap
+	n.mu.RUnlock()
+	if tap != nil && len(payload) > 0 {
+		//nolint:gosec // G115: SIP port fits uint16
+		tap(srcIP, uint16(srcPort), dstIP, uint16(dstPort), payload)
+	}
+}
+
+// Call sends SIP INVITE with ED-137C WG67-Version header and SDP offer, awaits 200 OK + SDP answer, and returns ActiveCall.
 func (n *SIPNode) Call(ctx context.Context, targetURIStr string, sdpOffer []byte) (*ActiveCall, []byte, error) {
+	return n.CallWithHeaders(ctx, targetURIStr, sdpOffer, map[string]string{
+		"Content-Type": "application/sdp",
+		"WG67-Version": n.cfg.WG67Version,
+		"Subject":      "radio",
+		"Priority":     "normal",
+	})
+}
+
+// CallWithHeaders sends a SIP INVITE with custom headers (used for ED-137C Radio, Telephony, and SIPREC).
+func (n *SIPNode) CallWithHeaders(ctx context.Context, targetURIStr string, body []byte, extraHeaders map[string]string) (*ActiveCall, []byte, error) {
 	var targetURI sip.Uri
 	if err := sip.ParseUri(targetURIStr, &targetURI); err != nil {
 		return nil, nil, fmt.Errorf("invalid target URI %s: %w", targetURIStr, err)
 	}
 
-	dialog, err := n.dialogs.Invite(ctx, targetURI, sdpOffer)
+	hdrs := make([]sip.Header, 0, len(extraHeaders))
+	for k, v := range extraHeaders {
+		hdrs = append(hdrs, sip.NewHeader(k, v))
+	}
+
+	dialog, err := n.dialogs.Invite(ctx, targetURI, body, hdrs...)
 	if err != nil {
 		return nil, nil, fmt.Errorf("SIP INVITE failed to %s: %w", targetURIStr, err)
+	}
+	if dialog.InviteRequest != nil {
+		n.emitTap(n.cfg.Host, n.cfg.Port, targetURI.Host, targetURI.Port, []byte(dialog.InviteRequest.String()))
 	}
 
 	// Wait for 200 OK answer
 	if err := dialog.WaitAnswer(ctx, sipgo.AnswerOptions{}); err != nil {
 		return nil, nil, fmt.Errorf("failed to receive 200 OK: %w", err)
+	}
+	if dialog.InviteResponse != nil {
+		n.emitTap(targetURI.Host, targetURI.Port, n.cfg.Host, n.cfg.Port, []byte(dialog.InviteResponse.String()))
 	}
 
 	// Send ACK to establish dialog
@@ -197,6 +277,8 @@ func (n *SIPNode) Ping(ctx context.Context, targetURIStr string) (rtt time.Durat
 
 	req := sip.NewRequest(sip.OPTIONS, targetURI)
 	req.AppendHeader(sip.NewHeader("Contact", n.contactHdr.Value()))
+	req.AppendHeader(sip.NewHeader("WG67-Version", n.cfg.WG67Version))
+	n.emitTap(n.cfg.Host, n.cfg.Port, targetURI.Host, targetURI.Port, []byte(req.String()))
 
 	start := time.Now()
 	tx, err := n.client.TransactionRequest(ctx, req)
@@ -206,6 +288,9 @@ func (n *SIPNode) Ping(ctx context.Context, targetURIStr string) (rtt time.Durat
 
 	select {
 	case res := <-tx.Responses():
+		if res != nil {
+			n.emitTap(targetURI.Host, targetURI.Port, n.cfg.Host, n.cfg.Port, []byte(res.String()))
+		}
 		if res != nil && res.StatusCode == sip.StatusOK {
 			return time.Since(start), nil
 		}
@@ -234,6 +319,11 @@ func (n *SIPNode) OptionsStats() (uint64, time.Time) {
 	return n.optionsCount, n.lastOptionsTime
 }
 
+// Transport returns the configured SIP transport protocol (udp, tcp, or tls).
+func (n *SIPNode) Transport() string {
+	return n.cfg.Transport
+}
+
 // Close gracefully stops the SIP node.
 func (n *SIPNode) Close() error {
 	n.cancel()
@@ -248,6 +338,14 @@ func (n *SIPNode) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	recipient := req.Recipient.String()
 	sdpOffer := req.Body()
 
+	n.emitTap(req.Source(), 0, n.cfg.Host, n.cfg.Port, []byte(req.String()))
+
+	if n.cfg.SendRinging {
+		ringing := sip.NewResponseFromRequest(req, sip.StatusRinging, "Ringing", nil)
+		ringing.AppendHeader(sip.NewHeader("WG67-Version", n.cfg.WG67Version))
+		_ = tx.Respond(ringing)
+	}
+
 	var sdpAnswer []byte
 	var err error
 
@@ -256,7 +354,7 @@ func (n *SIPNode) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	}
 
 	if err != nil {
-		res := sip.NewResponseFromRequest(req, sip.StatusServiceUnavailable, "Service Unavailable", nil)
+		res := sip.NewResponseFromRequest(req, sip.StatusBusyHere, "Busy Here / Rejected", nil)
 		_ = tx.Respond(res)
 		return
 	}
@@ -264,11 +362,14 @@ func (n *SIPNode) handleInvite(req *sip.Request, tx sip.ServerTransaction) {
 	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", sdpAnswer)
 	res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
 	res.AppendHeader(sip.NewHeader("Contact", n.contactHdr.Value()))
+	res.AppendHeader(sip.NewHeader("WG67-Version", n.cfg.WG67Version))
+	n.emitTap(n.cfg.Host, n.cfg.Port, req.Source(), 0, []byte(res.String()))
 	_ = tx.Respond(res)
 }
 
 func (n *SIPNode) handleBye(req *sip.Request, tx sip.ServerTransaction) {
 	callID := req.CallID().Value()
+	n.emitTap(req.Source(), 0, n.cfg.Host, n.cfg.Port, []byte(req.String()))
 	if n.cfg.OnBye != nil {
 		n.cfg.OnBye(callID)
 	}
@@ -302,5 +403,6 @@ func (n *SIPNode) handleOptions(req *sip.Request, tx sip.ServerTransaction) {
 
 	res := sip.NewResponseFromRequest(req, sip.StatusOK, "OK", nil)
 	res.AppendHeader(sip.NewHeader("Contact", n.contactHdr.Value()))
+	res.AppendHeader(sip.NewHeader("WG67-Version", n.cfg.WG67Version))
 	_ = tx.Respond(res)
 }

@@ -19,6 +19,7 @@ package media
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,16 +29,31 @@ import (
 	"time"
 )
 
-// RecordingMetadata stores information about an audio recording.
+// RecordingEvent captures a timestamped ED-137 Vol.4 signaling/quality event during a recording.
+type RecordingEvent struct {
+	OffsetMs int64  `json:"offset_ms"`
+	Type     string `json:"type"` // "PTT_ON", "PTT_OFF", "SQU_ON", "SQU_OFF", "SQI", "FAILOVER"
+	Detail   string `json:"detail"`
+}
+
+// RecordingMetadata stores ED-137 Vol.4 metadata about an audio recording (persisted as JSON sidecar).
 type RecordingMetadata struct {
-	ID          string    `json:"id"`
-	Timestamp   time.Time `json:"timestamp"`
-	Type        string    `json:"type"` // "Radio PTT (TX)", "Radio SQU (RX)", "Phone Call"
-	Channel     string    `json:"channel"`
-	DurationS   float64   `json:"duration_s"`
-	DurationStr string    `json:"duration_str"`
-	FilePath    string    `json:"file_path"`
-	SizeBytes   int64     `json:"size_bytes"`
+	ID          string           `json:"id"`
+	Timestamp   time.Time        `json:"timestamp"`
+	Type        string           `json:"type"` // "Radio PTT (TX)", "Radio SQU (RX)", "Phone Call"
+	Channel     string           `json:"channel"`
+	Frequency   string           `json:"frequency,omitempty"`
+	CallerURI   string           `json:"caller_uri,omitempty"`
+	PeerURI     string           `json:"peer_uri,omitempty"`
+	PTTType     string           `json:"ptt_type,omitempty"`
+	PTTID       uint8            `json:"ptt_id,omitempty"`
+	AvgSQI      float64          `json:"avg_sqi,omitempty"`
+	LossRatePct float64          `json:"loss_rate_pct,omitempty"`
+	Events      []RecordingEvent `json:"events,omitempty"`
+	DurationS   float64          `json:"duration_s"`
+	DurationStr string           `json:"duration_str"`
+	FilePath    string           `json:"file_path"`
+	SizeBytes   int64            `json:"size_bytes"`
 }
 
 const (
@@ -58,7 +74,7 @@ type RecorderConfig struct {
 	MaxDurationSeconds int
 }
 
-// Recorder manages local WAV audio file recording and cataloging.
+// Recorder manages local WAV audio file recording, JSON sidecar metadata, and cataloging.
 type Recorder struct {
 	mu                 sync.RWMutex
 	outputDir          string
@@ -70,11 +86,20 @@ type Recorder struct {
 }
 
 type activeSession struct {
-	id        string
-	recType   string
-	channel   string
-	startTime time.Time
-	samples   []int16
+	id          string
+	recType     string
+	channel     string
+	frequency   string
+	callerURI   string
+	peerURI     string
+	pttType     string
+	pttID       uint8
+	sqiSum      float64
+	sqiCount    int
+	lossRatePct float64
+	events      []RecordingEvent
+	startTime   time.Time
+	samples     []int16
 }
 
 // NewRecorderWithConfig initializes the recording storage with explicit limits.
@@ -119,6 +144,15 @@ func NewRecorder(outputDir string) (*Recorder, error) {
 	})
 }
 
+// OutputDir returns the sanitized root directory where recordings are stored.
+func (r *Recorder) OutputDir() string {
+	return r.outputDir
+}
+
+func sidecarPath(wavPath string) string {
+	return strings.TrimSuffix(wavPath, ".wav") + ".json"
+}
+
 func (r *Recorder) loadExistingRecordings() {
 	entries, err := os.ReadDir(r.outputDir)
 	if err != nil {
@@ -139,7 +173,18 @@ func (r *Recorder) loadExistingRecordings() {
 		filePath := filepath.Join(r.outputDir, base)
 		size := info.Size()
 
-		// Estimate duration from 8kHz 16-bit mono PCM (16000 bytes/sec + 44 bytes header)
+		// Prefer JSON sidecar metadata if available (ED-137 Vol.4 persistence)
+		if sidecarData, err := os.ReadFile(sidecarPath(filePath)); err == nil {
+			var meta RecordingMetadata
+			if err := json.Unmarshal(sidecarData, &meta); err == nil && meta.ID != "" {
+				meta.FilePath = filePath
+				meta.SizeBytes = size
+				r.recordings = append(r.recordings, meta)
+				continue
+			}
+		}
+
+		// Legacy filename fallback when no JSON sidecar exists
 		durationS := 0.0
 		if size > 44 {
 			durationS = float64(size-44) / 16000.0
@@ -198,12 +243,13 @@ func (r *Recorder) loadExistingRecordings() {
 		return r.recordings[i].Timestamp.After(r.recordings[j].Timestamp)
 	})
 
-	// Enforce maximum recordings limit on startup: purge oldest WAV files beyond limit
+	// Enforce maximum recordings limit on startup: purge oldest WAV + JSON files beyond limit
 	if len(r.recordings) > r.maxRecordings {
 		toDelete := r.recordings[r.maxRecordings:]
 		r.recordings = r.recordings[:r.maxRecordings]
 		for _, rec := range toDelete {
 			_ = os.Remove(rec.FilePath)
+			_ = os.Remove(sidecarPath(rec.FilePath))
 		}
 	}
 }
@@ -219,7 +265,56 @@ func (r *Recorder) StartRecording(sessionID, recType, channel string) {
 		channel:   channel,
 		startTime: time.Now(),
 		samples:   make([]int16, 0, 8000*10), // preallocate 10s
+		events:    make([]RecordingEvent, 0, 4),
 	}
+}
+
+// SetSessionMeta attaches ED-137 Vol.4 signaling metadata to an active recording session.
+func (r *Recorder) SetSessionMeta(sessionID, frequency, callerURI, peerURI, pttType string, pttID uint8) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sess, ok := r.activeRecord[sessionID]
+	if !ok {
+		return
+	}
+	sess.frequency = frequency
+	sess.callerURI = callerURI
+	sess.peerURI = peerURI
+	sess.pttType = pttType
+	sess.pttID = pttID
+}
+
+// RecordEvent appends a timestamped ED-137 event to an active recording session.
+func (r *Recorder) RecordEvent(sessionID, eventType, detail string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sess, ok := r.activeRecord[sessionID]
+	if !ok {
+		return
+	}
+	sess.events = append(sess.events, RecordingEvent{
+		OffsetMs: time.Since(sess.startTime).Milliseconds(),
+		Type:     eventType,
+		Detail:   detail,
+	})
+}
+
+// UpdateSessionQuality records SQI and packet loss telemetry for an active recording session.
+func (r *Recorder) UpdateSessionQuality(sessionID string, sqi uint8, lossRatePct float64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	sess, ok := r.activeRecord[sessionID]
+	if !ok {
+		return
+	}
+	if sqi > 0 {
+		sess.sqiSum += float64(sqi)
+		sess.sqiCount++
+	}
+	sess.lossRatePct = lossRatePct
 }
 
 // AppendSamples adds 16-bit linear PCM samples to an active recording session up to maxDurationSeconds.
@@ -243,7 +338,7 @@ func (r *Recorder) AppendSamples(sessionID string, samples []int16) {
 	sess.samples = append(sess.samples, samples...)
 }
 
-// StopRecording finalizes the session, writes the WAV file to disk, and indexes it.
+// StopRecording finalizes the session, writes WAV + JSON sidecar metadata to disk, and indexes it.
 func (r *Recorder) StopRecording(sessionID string) (*RecordingMetadata, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -255,7 +350,6 @@ func (r *Recorder) StopRecording(sessionID string) (*RecordingMetadata, error) {
 	delete(r.activeRecord, sessionID)
 
 	duration := float64(len(sess.samples)) / 8000.0
-	// Ignore empty recordings
 	if len(sess.samples) == 0 {
 		return nil, nil
 	}
@@ -268,26 +362,45 @@ func (r *Recorder) StopRecording(sessionID string) (*RecordingMetadata, error) {
 		return nil, fmt.Errorf("failed to write WAV file %s: %w", filePath, err)
 	}
 
+	avgSQI := 0.0
+	if sess.sqiCount > 0 {
+		avgSQI = sess.sqiSum / float64(sess.sqiCount)
+	}
+
 	meta := RecordingMetadata{
 		ID:          sessionID,
 		Timestamp:   sess.startTime,
 		Type:        sess.recType,
 		Channel:     sess.channel,
+		Frequency:   sess.frequency,
+		CallerURI:   sess.callerURI,
+		PeerURI:     sess.peerURI,
+		PTTType:     sess.pttType,
+		PTTID:       sess.pttID,
+		AvgSQI:      avgSQI,
+		LossRatePct: sess.lossRatePct,
+		Events:      sess.events,
 		DurationS:   duration,
 		DurationStr: fmt.Sprintf("%02d:%02d", int(duration)/60, int(duration)%60),
 		FilePath:    filePath,
 		SizeBytes:   int64(len(wavBytes)),
 	}
 
+	// Persist ED-137 Vol.4 JSON sidecar metadata alongside WAV
+	if metaJSON, err := json.MarshalIndent(meta, "", "  "); err == nil {
+		_ = os.WriteFile(sidecarPath(filePath), metaJSON, 0o600)
+	}
+
 	// Prepend to catalog (newest first)
 	r.recordings = append([]RecordingMetadata{meta}, r.recordings...)
 
-	// Enforce FIFO retention: purge oldest files exceeding maxRecordings
+	// Enforce FIFO retention: purge oldest WAV + JSON sidecar files exceeding maxRecordings
 	if len(r.recordings) > r.maxRecordings {
 		toDelete := r.recordings[r.maxRecordings:]
 		r.recordings = r.recordings[:r.maxRecordings]
 		for _, oldRec := range toDelete {
 			_ = os.Remove(oldRec.FilePath)
+			_ = os.Remove(sidecarPath(oldRec.FilePath))
 		}
 	}
 

@@ -20,12 +20,16 @@ import (
 	"container/heap"
 	"sync"
 	"time"
+
+	"github.com/sh0jitmy/aerovoice/internal/ed137"
 )
 
 // BufferedPacket represents a single queued RTP packet.
 type BufferedPacket struct {
 	SequenceNumber uint16
 	Timestamp      uint32
+	PayloadType    uint8
+	Ext            *ed137.RadioHeaderExtension
 	Payload        []byte
 	ArrivalTime    time.Time
 	PlayTime       time.Time
@@ -73,6 +77,7 @@ type JitterBuffer struct {
 	started        bool
 	playoutBase    time.Time
 	firstPktTime   time.Time
+	lastArrival    time.Time
 	firstTimestamp uint32
 }
 
@@ -90,7 +95,7 @@ func NewJitterBuffer(targetDelayMs int, adaptive bool) *JitterBuffer {
 	return jb
 }
 
-// SetTargetDelay updates the buffer depth dynamically (10ms .. 120ms).
+// SetTargetDelay updates the buffer depth dynamically (10ms .. 200ms).
 func (jb *JitterBuffer) SetTargetDelay(delayMs int) {
 	jb.mu.Lock()
 	defer jb.mu.Unlock()
@@ -111,33 +116,56 @@ func (jb *JitterBuffer) TargetDelayMs() int {
 
 // Push adds an incoming RTP packet to the buffer.
 func (jb *JitterBuffer) Push(seq uint16, timestamp uint32, payload []byte) {
+	jb.PushWithMeta(seq, timestamp, 0, nil, payload)
+}
+
+// PushWithMeta adds an incoming RTP packet along with payload type and ED-137 header extension.
+func (jb *JitterBuffer) PushWithMeta(seq uint16, timestamp uint32, payloadType uint8, ext *ed137.RadioHeaderExtension, payload []byte) {
 	jb.mu.Lock()
 	defer jb.mu.Unlock()
 
 	now := time.Now()
-	if !jb.started {
+	// Re-anchor talkspurt when silence gap exceeds 60ms and buffer is drained, or when not started.
+	if !jb.started || (jb.pq.Len() == 0 && !jb.lastArrival.IsZero() && now.Sub(jb.lastArrival) > 60*time.Millisecond) {
 		jb.started = true
 		jb.firstPktTime = now
 		jb.firstTimestamp = timestamp
 		jb.playoutBase = now.Add(jb.targetDelay)
 	}
+	jb.lastArrival = now
 
 	//nolint:gosec // G115: RTP timestamp difference calculation
 	tsDiff := int32(timestamp - jb.firstTimestamp)
+	if tsDiff < -8000 || tsDiff > 80000 {
+		// Re-anchor on large timestamp jump (e.g. SSRC change or stream restart)
+		jb.firstPktTime = now
+		jb.firstTimestamp = timestamp
+		jb.playoutBase = now.Add(jb.targetDelay)
+		tsDiff = 0
+	}
 	playTime := jb.playoutBase.Add(time.Duration(tsDiff/8) * time.Millisecond)
 
 	pkt := &BufferedPacket{
 		SequenceNumber: seq,
 		Timestamp:      timestamp,
+		PayloadType:    payloadType,
+		Ext:            ext,
 		Payload:        payload,
 		ArrivalTime:    now,
 		PlayTime:       playTime,
 	}
 
-	// If packet arrived way too late for playout base, drop it
+	// If packet arrived way too late during an active stream, drop it; if buffer is empty, re-anchor talkspurt.
 	if now.After(pkt.PlayTime.Add(jb.targetDelay * 2)) {
-		jb.droppedLate++
-		return
+		if jb.pq.Len() == 0 {
+			jb.firstPktTime = now
+			jb.firstTimestamp = timestamp
+			jb.playoutBase = now.Add(jb.targetDelay)
+			pkt.PlayTime = jb.playoutBase
+		} else {
+			jb.droppedLate++
+			return
+		}
 	}
 
 	heap.Push(&jb.pq, pkt)
@@ -156,13 +184,20 @@ func (jb *JitterBuffer) PopReady() *BufferedPacket {
 	now := time.Now()
 	earliest := jb.pq[0]
 
-	// Ready if current time >= playout time, or if buffer is getting too full (> targetDelay * 3)
-	if now.After(earliest.PlayTime) || jb.pq.Len() > 30 {
+	// Ready if current time >= playout time, or if buffer is getting too full
+	if !now.Before(earliest.PlayTime) || jb.pq.Len() > 30 {
 		item := heap.Pop(&jb.pq).(*BufferedPacket)
 		return item
 	}
 
 	return nil
+}
+
+// Len returns the number of packets currently buffered.
+func (jb *JitterBuffer) Len() int {
+	jb.mu.Lock()
+	defer jb.mu.Unlock()
+	return jb.pq.Len()
 }
 
 // Reset clears the buffer.
@@ -173,6 +208,7 @@ func (jb *JitterBuffer) Reset() {
 	jb.pq = make(PacketHeap, 0, 64)
 	heap.Init(&jb.pq)
 	jb.started = false
+	jb.lastArrival = time.Time{}
 }
 
 // DroppedLateCount returns total dropped late packets.

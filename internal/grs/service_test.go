@@ -31,20 +31,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func freeUDPPort(t *testing.T) int {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	require.NoError(t, err)
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+	_ = conn.Close()
+	return port
+}
+
 func TestGRSService_InitAndControls(t *testing.T) {
 	t.Parallel()
 
-	freeUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	require.NoError(t, err)
-	sipPort := freeUDP.LocalAddr().(*net.UDPAddr).Port
-	_ = freeUDP.Close()
+	sipPort := freeUDPPort(t)
+	rtpPort := freeUDPPort(t)
 
 	cfg := &config.GRSConfig{
 		GRS: config.GRSStationConfig{
 			SIPHost:      "127.0.0.1",
 			SIPPort:      sipPort,
 			RTPHost:      "127.0.0.1",
-			RTPPort:      sipPort + 500,
+			RTPPort:      rtpPort,
 			StationName:  "Test-GRS-Station",
 			Frequency:    "118.100 MHz",
 			DefaultPtime: 10,
@@ -103,22 +110,16 @@ func TestGRSService_InitAndControls(t *testing.T) {
 func TestGRSService_SilentDropSimulation(t *testing.T) {
 	t.Parallel()
 
-	freeUDP1, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	require.NoError(t, err)
-	grsSIPPort := freeUDP1.LocalAddr().(*net.UDPAddr).Port
-	_ = freeUDP1.Close()
-
-	freeUDP2, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	require.NoError(t, err)
-	clientSIPPort := freeUDP2.LocalAddr().(*net.UDPAddr).Port
-	_ = freeUDP2.Close()
+	grsSIPPort := freeUDPPort(t)
+	grsRTPPort := freeUDPPort(t)
+	clientSIPPort := freeUDPPort(t)
 
 	cfg := &config.GRSConfig{
 		GRS: config.GRSStationConfig{
 			SIPHost:      "127.0.0.1",
 			SIPPort:      grsSIPPort,
 			RTPHost:      "127.0.0.1",
-			RTPPort:      grsSIPPort + 500,
+			RTPPort:      grsRTPPort,
 			StationName:  "Drop-Test-GRS",
 			Frequency:    "120.500 MHz",
 			DefaultPtime: 10,
@@ -157,17 +158,15 @@ func TestGRSService_SilentDropSimulation(t *testing.T) {
 func TestGRSService_LoopbackEcho(t *testing.T) {
 	t.Parallel()
 
-	freeUDP, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
-	require.NoError(t, err)
-	sipPort := freeUDP.LocalAddr().(*net.UDPAddr).Port
-	_ = freeUDP.Close()
+	sipPort := freeUDPPort(t)
+	rtpPort := freeUDPPort(t)
 
 	cfg := &config.GRSConfig{
 		GRS: config.GRSStationConfig{
 			SIPHost:      "127.0.0.1",
 			SIPPort:      sipPort,
 			RTPHost:      "127.0.0.1",
-			RTPPort:      sipPort + 500,
+			RTPPort:      rtpPort,
 			StationName:  "Loopback-Test-GRS",
 			Frequency:    "118.100 MHz",
 			DefaultPtime: 10,

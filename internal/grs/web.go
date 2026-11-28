@@ -30,33 +30,36 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/sh0jitmy/aerovoice/internal/media/codec"
+	"github.com/sh0jitmy/aerovoice/internal/metrics"
+	"github.com/sh0jitmy/aerovoice/internal/security"
 )
-
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true // Allow all origins for local emulator
-	},
-}
 
 // WebServer provides the GRS emulator testbench console UI.
 type WebServer struct {
 	svc       *Service
 	server    *http.Server
+	upgrader  websocket.Upgrader
 	wsClients map[*websocket.Conn]bool
 	wsMu      sync.Mutex
 }
 
 // NewWebServer initializes the GRS testbench Web console.
 func NewWebServer(svc *Service, host string, port int) (*WebServer, error) {
+	secCfg := svc.Config().Security
 	ws := &WebServer{
-		svc:       svc,
+		svc: svc,
+		upgrader: websocket.Upgrader{
+			CheckOrigin: security.NewOriginChecker(secCfg.AllowedOrigins),
+		},
 		wsClients: make(map[*websocket.Conn]bool),
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", ws.handleIndex)
+	mux.HandleFunc("/metrics", ws.handleMetrics)
 	mux.HandleFunc("/api/snapshot", ws.handleSnapshot)
 	mux.HandleFunc("/api/squelch", ws.handleSquelch)
+	mux.HandleFunc("/api/sqi", ws.handleSQI)
 	mux.HandleFunc("/api/source", ws.handleSource)
 	mux.HandleFunc("/api/impairment", ws.handleImpairment)
 	mux.HandleFunc("/api/silent_drop", ws.handleSilentDrop)
@@ -64,9 +67,13 @@ func NewWebServer(svc *Service, host string, port int) (*WebServer, error) {
 	mux.HandleFunc("/api/logs/clear", ws.handleClearLogs)
 	mux.HandleFunc("/ws/audio", ws.handleWSAudio)
 
+	if secCfg.EnablePprof {
+		security.RegisterLoopbackPprof(mux)
+	}
+
 	ws.server = &http.Server{
 		Addr:              fmt.Sprintf("%s:%d", host, port),
-		Handler:           mux,
+		Handler:           security.Middleware(secCfg, mux),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
@@ -175,8 +182,22 @@ func (w *WebServer) handleCall(rw http.ResponseWriter, r *http.Request) {
 	rw.WriteHeader(http.StatusOK)
 }
 
+func (w *WebServer) handleMetrics(rw http.ResponseWriter, r *http.Request) {
+	rw.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	metrics.WriteGRSMetrics(rw, w.svc.MetricsSnapshot())
+}
+
+func (w *WebServer) handleSQI(rw http.ResponseWriter, r *http.Request) {
+	val, err := strconv.Atoi(r.URL.Query().Get("val"))
+	if err == nil && val >= 0 && val <= 100 {
+		//nolint:gosec // G115: bounded 0..100
+		w.svc.SetSQI(uint8(val))
+	}
+	rw.WriteHeader(http.StatusOK)
+}
+
 func (w *WebServer) handleWSAudio(rw http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(rw, r, nil)
+	conn, err := w.upgrader.Upgrade(rw, r, nil)
 	if err != nil {
 		return
 	}

@@ -23,29 +23,31 @@ Aerovoice は、管制卓（VCS: Voice Communication System）コンソールと
 ## 🚀 主な機能 (Key Features)
 
 ### 1. Radio (ED-137C Volume 1 相当)
-- **SIP/SDP 呼制御**: RFC 4566 / RFC 3261 に準拠したセッション確立（`a=ptime:10`, `a=ptime:20` 両対応、G.711 A-law / μ-law ネゴシエーション）。
-- **ED-137 RTP ヘッダ拡張**: Profile `0x0167` による PTT Type（Normal / Priority / Emergency）、PTT-ID、Downlink Squelch（SQU）、Signal Quality Index（SQI 0〜100）の完全送受信。
-- **Web Audio API & リアルタイム FFT スペクトラム**: マイク入力（ブラウザ標準）および受信音声を 8kHz でサンプリングし、Canvas 上に 60FPS のリアルタイムオーディオスペクトラム（0〜4kHz）と VU メーターを描画。英語航空テスト音声（"Radio check, radio check..."）および日本語テスト音声（「テスト、テスト。本日は晴天なり...」）の豊かな声帯フォルマントを可視化。
-- **安全な完全無音化 (Audio ON / OFF)**: Audio OFF 時に Web Audio ハードウェア（AudioContext）を完全解放し、マイク入力トラックを物理停止してノイズや暗騒音のスピーカー漏れを完全ゼロ化（Complete Disable）。
-- **動的ジッタバッファ & スケジューリング再生**: 受信パケットの重なり・音割れを解消する正確なキュー再生と、UI のスライダーによる 10ms 〜 120ms のジッタバッファ動的調整。
+- **ED-137C SIP/SDP 呼制御 & R2S Keepalive**: `WG67-Version: radio.02` ヘッダ、`a=type:Radio`、`a=bss:RSSI`、`a=txrxmode`、`a=R2S-KeepAlivePeriod` / `Multiplier`、`a=fid`、および SIPS (TLS) / SRTP (`RTP/SAVP`) 設定に対応し、無音時の R2S Keepalive パケットを送受信。
+- **ED-137 RTP ヘッダ拡張 & TLV 追加機能**: Profile `0x0167` による PTT Type（Normal / Priority / Emergency / Test）、PTT-ID、Downlink Squelch（SQU）、SQI (0〜100)、SCT/PTT-Mute フラグ、および TLV 追加機能（BSS / CLIMAX / SELCAL）を送受信。
+- **PTT 優先調停・Stuck-Mic 保護・周波数カップリング**: GRS 側の優先度割込み（`Emergency > Priority > Normal`）、VCS 側の複数チャンネル同時送信カップリング、送信タイムアウトによる Stuck-Mic 自動解除を搭載。
+- **Main/Standby 自動フェイルオーバー & BSS 最良信号選択**: Supervision / R2S タイムアウトと連動した自動・手動フェイルオーバー、SQI 比較による BSS 選択、および単一プロセス複数局起動（`make grs-multi-run` / `configs/grs-multi.yaml`）に対応。
+- **完全オフライン HTMX (`//go:embed`) & 動的ジッタバッファ実再生**: `htmx.min.js` をバイナリに完全埋め込みし閉域環境でも動作。5ms プレイアウト・ループによるジッタバッファ並べ替え実再生と遅延破棄メトリクスを提供。
 
 ### 2. Telephony (ED-137C Volume 2 相当)
-- **Direct Access (DA) 短縮通話**: 管制卓間のダイレクト通話をワンクリックで発信・着信（Full-Duplex）。
-- **多言語音声通話試験**: 英語（"This is an ED-137 telephone quality test..."）および日本語（「テスト、テスト。本日は晴天なり...」）による明瞭な通話品質評価。
-- **1kHz 試験トーン通話**: 1000Hz 純粋正弦波による回線疎通・音響歪み検証。
-- **300ms エコーバック通話**: 受信した音声を 300ms 遅延させて折り返すループバック通話による受話確認。
+- **Direct Access (DA) 双方向通話 & 着信応答**: VCS からの発信に加え、GRS 等からの着信（`180 Ringing`）を VCS UI 上で応答（Answer）／拒否（Reject）または自動応答可能。
+- **多言語音声・1kHz トーン・300ms エコーバック試験**: 英語・日本語音声アナウンス、1kHz 正弦波、300ms エコーバック通話による品質検証。
 
-### 3. Recordings (ED-137C Volume 4 相当)
-- **自動 WAV ロギング**: PTT 送信時、SQU 受信時、電話通話時に自動で 8kHz 16-bit Linear PCM WAV ファイルを生成・カタログ化。
-- **ブラウザインライン再生**: 録音タブからワンクリックで再生およびダウンロード可能。
+### 3. Recordings & SIPREC (ED-137C Volume 4 相当)
+- **自動 WAV + JSON サイドカーメタデータ**: 録音 WAV に加え周波数・対向局・PTT/SQU イベント時刻・SQI・ロス率を `.json` サイドカーに永続化。
+- **SIPREC (RFC 7866) クライアント**: `recording.siprec_srs_uri` 設定時に `multipart/mixed`（SDP + `rs-metadata+xml`）で外部録音サーバ (SRS) へセッション送信。
 
-### 4. Supervision (ED-137C Volume 5 相当)
-- **SIP OPTIONS 死活監視**: GRS ノードに対してバックグラウンドで OPTIONS リクエストを定期送出し、RTT（往復遅延）とオンライン/オフライン状態をリアルタイム表示。
+### 4. Supervision・可観測性・セキュリティ (ED-137C Volume 5 相当)
+- **SIP OPTIONS 死活監視 & フェイルオーバー連携**: RTT 計測・オンライン監視および Standby 局への自動切替。
+- **Prometheus `/metrics` & Go 1.27 `goroutineleak` 診断**: VCS / GRS 双方で `/metrics` を公開。`security.enable_pprof: true` 時はループバック限定で `/debug/pprof/goroutineleak` を提供。
+- **セキュリティ強化**: Bearer Token / Basic 認証ミドルウェア、WebSocket Origin 検証、録音ファイルパストラバーサル防止、SIPS (TLS) / SRTP オプションを搭載。
 
-### 5. PCAP 事後診断エンジン (Post-Mortem Analysis)
-- **ピュア Go PCAP パーサー**: `pcapgo` を用いた CGO/外部ライブラリ非依存の PCAP/PCAPNG 解析。
-- **VoIP コール & ED-137 抽出**: パケットごとの PTT/SQU/SQI/ジッタ推移タイムラインを可視化。
-- **音声復元**: PCAP 内の RTP ペイロードから音声を自動復元し、ブラウザ上で即座に再生可能。
+### 5. PCAP / PCAPNG 事後診断 & ライブキャプチャ
+- **PCAP / PCAPNG・Loopback/SLL 対応**: `.pcap` / `.pcapng` 自動判定および Ethernet / macOS Loopback (`lo0`) / Linux SLL / IPv6 に対応。
+- **ワンクリック Live Capture**: VCS の PCAP タブから通信を直接ライブ収録し、その場で即座に解析・WAV 復元・`.pcap` ダウンロードが可能。
+
+### 6. CLI ヘッドレス相互接続テストランナー (`bin/aerovoice-check`)
+- **CI / 実機受入試験の自動化**: `bin/aerovoice-check -target sip:radio@127.0.0.1:5070 -junit report.xml -json report.json` により、ブラウザ不要で OPTIONS / INVITE+SDP / PTT / R2S Keepalive / BYE を自動検証し JUnit XML・JSON レポートを出力。
 
 ### 6. GRS シミュレータ・テストベンチ (`http://127.0.0.1:8081`)
 - **生スピーカー受話確認**: VCS から PTT 送信された音声を、対向 GRS 側のコンソールで直接スピーカー再生＆VU/FFT 表示（Speaker ON/OFF トグル対応）。

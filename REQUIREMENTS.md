@@ -6,7 +6,7 @@
 ## 📋 要件チェックリスト
 
 ### 1. プロジェクト初期セットアップ
-- [x] **R-1.1 モジュール名のカスタマイズ**: `go.mod` 内のモジュール名を自身のGitHubリポジトリ名に変更し、サポートするGoのバージョン（最新Go 1.26およびその直前1.25以上）が正しく指定されていること。
+- [x] **R-1.1 モジュール名のカスタマイズ**: `go.mod` 内のモジュール名を自身のGitHubリポジトリ名に変更し、サポートするGoのバージョン（最新Go 1.27およびその直前1.26以上）が正しく指定されていること。
 - [x] **R-1.2 GitHub Actions 権限設定**: `tagpr` や `goreleaser` が動作するように、GitHubリポジトリの `Settings > Actions > General > Workflow permissions` で 「Read and write permissions」が許可されていること。
 
 ### 2. 品質・セキュリティ基準
@@ -36,11 +36,14 @@
 - [x] **R-3.6 クロスコンパイル & ポータブル配布**: CGO_ENABLED=0 による Windows/macOS（Intel/ARM）クロスコンパイル（`make build-cross`）が整備され、単一バイナリでどこでも即座に実行可能であること。
 - [x] **R-3.7 AI カスタムスキル体系の整備 (Claude & Antigravity 両対応)**: 26種類の専門スキルが `.claude/skills/` および `.agents/skills/` に配備され、`make check` により構文検証をパスすること。
 - [x] **R-3.8 リリース管理＆Go バージョン SSOT**: `go-version-file: 'go.mod'` により Go バージョンを `go.mod` に一元管理し、`internal/version/version.go` から GoReleaser v2 `-ldflags` によるメタデータ埋め込みが実装されていること。
+- [x] **R-3.9 ジッタバッファ実再生＆完全オフライン HTMX 内包**: RTP 受信経路に `JitterBuffer` プレイアウト・ループが接続され、`htmx.min.js` が `//go:embed` でバイナリ完全内包されていること。
+- [x] **R-3.10 ED-137C 相互接続拡張（SDP/R2S/PTT調停/カップリング/Failover/BSS/着信応答）**: ED-137C 準拠 SDP・`WG67-Version`・R2S Keepalive・PTT 優先調停・Stuck-Mic 保護・周波数カップリング・Main/Standby フェイルオーバー・BSS 最良信号選択・VCS 電話着信応答が実装・検証されていること。
+- [x] **R-3.11 PCAPNG/Loopback/LiveCapture・Vol.4 メタデータ/SIPREC・CLI 適合試験・Prometheus/Security**: PCAPNG/Loopback 解析・ライブ PCAP 収録、JSON サイドカー＋SIPREC (RFC 7866)、`aerovoice-check` CLI（JUnit/JSON 出力）、`/metrics`・ループバック限定 `goroutineleak` pprof・認証/Origin/SIPS/SRTP セキュリティ制御が整備されていること。
 
 ---
 
 ## 📈 自己評価結果
 
-- **合計要件数**: 26
-- **達成要件数**: 26 / 26
-- **適合率 (達成数/26)**: 100.00 %
+- **合計要件数**: 29
+- **達成要件数**: 29 / 29
+- **適合率 (達成数/29)**: 100.00 %
