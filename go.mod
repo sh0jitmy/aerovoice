@@ -3,7 +3,7 @@ module github.com/sh0jitmy/aerovoice
 go 1.27.5
 
 require (
-	github.com/emiago/sipgo v1.7.4
+	github.com/emiago/sipgo v1.7.6
 	github.com/google/gopacket v1.1.19
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/pion/rtp/v2 v2.0.0
@@ -14,7 +14,7 @@ require (
 
 require (
 	github.com/gobwas/httphead v0.1.0 // indirect
-	github.com/gobwas/ws v1.5.0 // indirect
+	github.com/gobwas/ws v1.6.1 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/icholy/digest v1.2.0 // indirect
