@@ -1,6 +1,6 @@
 module github.com/sh0jitmy/aerovoice
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/emiago/sipgo v1.7.4
@@ -22,7 +22,7 @@ require (
 	github.com/pion/randutil v0.1.0 // indirect
 	github.com/rogpeppe/go-internal v1.14.1 // indirect
 	go.yaml.in/yaml/v3 v3.0.5 // indirect
-	golang.org/x/net v0.59.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.23.0 // indirect
-	golang.org/x/sys v0.48.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )
