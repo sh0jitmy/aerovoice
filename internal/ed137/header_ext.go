@@ -241,12 +241,14 @@ func DecodeFullExtension(data []byte) (*RadioHeaderExtension, error) {
 		return nil, ErrPayloadTooShort
 	}
 
-	end := 4 + int(lengthWords)*4
-	if end > len(data) {
+	payloadLen := int(lengthWords) * 4
+	if payloadLen < 4 || payloadLen > len(data)-4 {
 		return nil, ErrPayloadTooShort
 	}
 
-	return DecodePayload(data[4:end])
+	payload := make([]byte, payloadLen)
+	copy(payload, data[4:])
+	return DecodePayload(payload)
 }
 
 func boolToBit(b bool) uint8 {
