@@ -1,5 +1,12 @@
 # Changelog
 
+## [v0.0.7](https://github.com/sh0jitmy/aerovoice/compare/v0.0.6...v0.0.7) - 2026-12-30
+
+- fix(deps): upgrade Go to 1.27.5 and golang.org/x/net to v0.64.0 by @sh0jitmy in https://github.com/sh0jitmy/aerovoice/pull/39
+- build(deps): bump github.com/emiago/sipgo from 1.7.4 to 1.7.6 in the minor-and-patch group by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/41
+- ci(deps): bump actions/upload-pages-artifact from 5.0.0 to 5.0.1 in the github-actions group by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/38
+- ci(deps): bump the github-actions group with 3 updates by @dependabot[bot] in https://github.com/sh0jitmy/aerovoice/pull/42
+
 ## [v0.0.6](https://github.com/sh0jitmy/aerovoice/compare/v0.0.5...v0.0.6) - 2026-11-28
 
 - chore: bump Go version to 1.26.10 and apply Effective Go refactoring by @sh0jitmy in https://github.com/sh0jitmy/aerovoice/pull/28
